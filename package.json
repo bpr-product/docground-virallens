@@ -1,0 +1,42 @@
+{
+  "name": "docground",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/web"],
+  "engines": {"node": ">=22.16.0"},
+  "scripts": {
+    "dev:api": "tsx --env-file=.env apps/api/src/server.ts",
+    "dev:worker": "tsx --env-file=.env apps/worker/src/worker.ts",
+    "dev:web": "npm run dev -w @docground/web",
+    "api": "tsx apps/api/src/server.ts",
+    "worker": "tsx apps/worker/src/worker.ts",
+    "migrate": "tsx packages/database/migrate.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w @docground/web",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "build": "npm run build -w @docground/web",
+    "start": "docker compose up --build"
+  },
+  "dependencies": {
+    "@ai-sdk/openai": "^3.0.0",
+    "@azure/storage-blob": "^12.28.0",
+    "ai": "^6.0.0",
+    "better-auth": "^1.4.0",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.0.0",
+    "helmet": "^8.0.0",
+    "multer": "^2.0.2",
+    "pdf-parse": "^2.4.5",
+    "pg": "^8.16.0",
+    "pino": "^9.6.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/multer": "^2.0.0",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.15.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3"
+  }
+}
