@@ -48,6 +48,14 @@ services:
       context: .
       target: backend
     command: npm run worker
+    # Bound native PDF/OCR work; use a dedicated hardened worker in production.
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m,mode=1777
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}

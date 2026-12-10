@@ -72,6 +72,7 @@ export type Citation = {
     pageNumber: number;
     quote: string;
     claimIndex: number;
+    extractionMethod?: 'pdf_text' | 'ocr';
 };
 export type Answer = {
     status: 'answered' | 'insufficient_evidence' | 'conflicting_evidence' | 'clarification_required';

@@ -9,6 +9,7 @@ export type Evidence = {
     pageNumber: number;
     content: string;
     kind: 'text' | 'table';
+    extractionMethod?: 'pdf_text' | 'ocr' | null;
     score?: number;
 };
 export function abstain(reason = 'I could not find enough supporting evidence in your current documents to answer this question reliably.'): Answer { return { status: 'insufficient_evidence', claims: [], citations: [], explanation: reason }; }
@@ -34,7 +35,7 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
             if (!source || quote.length < 5 || quote.length > 1200 || !normalized(source.content).includes(quote))
                 return abstain();
             const id = randomUUID();
-            citations.push({ id, chunkId: source.chunkId, documentId: source.documentId, versionId: source.versionId, documentName: source.documentName, pageNumber: source.pageNumber, quote, claimIndex });
+            citations.push({ id, chunkId: source.chunkId, documentId: source.documentId, versionId: source.versionId, documentName: source.documentName, pageNumber: source.pageNumber, quote, claimIndex, ...(source.extractionMethod ? { extractionMethod: source.extractionMethod } : {}) });
             citationIds.push(id);
         }
         claims.push({ text: claim.text, citationIds });

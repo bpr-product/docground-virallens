@@ -7,3 +7,5 @@
 - Revoke access before cleanup. Purge all versions and dependent messages; retries must be idempotent. Document third-party and backup retention honestly.
 - Do not log raw content or secrets. Validate inputs and bound resource usage. Keep dependencies minimal. Never fabricate test outcomes, commit history or AI mistakes.
 - Test one vertical slice at a time. Record decisions and genuine failures in AI_DEVELOPMENT_LOG.md. Do not claim full production readiness without integration tests.
+
+Local document processing is the default. Prefer open-source Poppler/Tesseract; do not introduce a mandatory paid parser. Preserve page provenance, distinguish OCR from original text, and do not infer ambiguous table relationships as facts. Do not claim broad accuracy from a handful of synthetic fixtures.

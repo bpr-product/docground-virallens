@@ -3,6 +3,7 @@ import { invalid } from '../core/errors.ts';
 export type Span = {
     pageNumber: number;
     polygon?: number[];
+    coordinateSpace?: 'normalized';
 };
 export type Block = {
     kind: 'text' | 'table';
@@ -11,6 +12,8 @@ export type Block = {
     section?: string;
     source?: {
         spans?: Span[];
+        method?: 'pdf_text' | 'ocr';
+        confidence?: number;
         table?: number;
         row?: number;
         cells?: string[];
@@ -84,6 +87,6 @@ export function buildChunks(parsed: ParsedDocument): Chunk[] {
         }
     }
     if (!result.length)
-        throw invalid('No readable text was found. Scanned PDFs require the layout/OCR provider.', 'NO_TEXT');
+        throw invalid('No reliably readable text was found. Try a clearer or text-based PDF.', 'NO_TEXT');
     return result;
 }

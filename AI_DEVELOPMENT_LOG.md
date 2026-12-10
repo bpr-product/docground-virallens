@@ -18,3 +18,11 @@ Another actual issue was identified by the partial TypeScript check: `Object.fre
 - Added actual unit tests, live acceptance test scaffold, deployment composition and documentation; validated Neon RLS using rolled-back fixtures.
 
 No AI failure is represented as a live failure unless it was actually observed; no unexecuted tests are recorded as passing.
+
+## Free-first local extraction revision
+
+Replaced the unverified JavaScript-only parser with a TypeScript-controlled Poppler/Tesseract adapter, using real native tools installed in the authoring environment. Chose native binaries over Tesseract.js for bounded page rendering and direct testing; no extra npm package or cloud extraction credentials. The optional Azure adapter is retained but not used by default.
+
+A new embedded-scan test initially failed because our generated native heading was positioned partly outside the PDF page. Inspection of Tesseract TSV showed four very low-confidence clipped words; the quality gate correctly rejected the OCR pass. Fixed the fixture coordinates rather than weakening the quality threshold, then verified the mixed-content test passed. This is a real test-design error caught during implementation.
+
+19 core tests and 13 native-parser tests pass. Full npm installation and Docker execution remain blocked in this environment.

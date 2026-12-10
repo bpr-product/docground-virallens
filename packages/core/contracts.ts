@@ -14,6 +14,7 @@ export type Citation = {
     pageNumber: number;
     quote: string;
     claimIndex: number;
+    extractionMethod?: 'pdf_text' | 'ocr';
 };
 export type Answer = {
     status: AnswerDraft['status'];

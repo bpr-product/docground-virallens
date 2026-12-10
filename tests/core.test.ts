@@ -25,3 +25,8 @@ test('uncited factual claim is rejected', () => assert.equal(validateDraft({ ...
 test('unsupported explanation from model is not published', () => { const a = validateDraft({ ...valid, explanation: 'PRIVATE SECRET' }, [source]); assert.equal(a.explanation, ''); assert.equal(abstain().citations.length, 0); });
 test('conflicting evidence remains explicit', () => assert.equal(validateDraft({ ...valid, status: 'conflicting_evidence' }, [source]).status, 'conflicting_evidence'));
 test('problem response uses stable code and correlation ID', () => assert.deepEqual(problem(new AppError(409, 'STATE_CHANGED', 'Try again', true), 'r1'), { type: 'urn:docground:error:state_changed', title: 'STATE CHANGED', status: 409, code: 'STATE_CHANGED', detail: 'Try again', requestId: 'r1', retryable: true }));
+
+test('OCR provenance is carried into server-owned citations', () => {
+    const answer = validateDraft(valid, [{ ...source, extractionMethod: 'ocr' }]);
+    assert.equal(answer.citations[0]?.extractionMethod, 'ocr');
+});

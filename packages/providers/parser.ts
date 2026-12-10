@@ -1,8 +1,7 @@
-import { PDFParse, PasswordException } from 'pdf-parse';
+import { withPdf, parseLocalFile } from './local-parser.ts';
 import { config } from '../core/config.ts';
-import { policy } from '../core/policy.ts';
 import { AppError, invalid } from '../core/errors.ts';
-import { normalizeText, tableBlocks } from '../documents/content.ts';
+import { normalizeText } from '../documents/content.ts';
 import type { Block, ParsedDocument } from '../documents/content.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 interface Region {
@@ -35,31 +34,6 @@ interface LayoutResult {
         }[];
         boundingRegions?: Region[];
     }[];
-}
-async function localParse(parser: PDFParse, pageCount: number): Promise<ParsedDocument> {
-    const text = await parser.getText();
-    const blocks: Block[] = [];
-    const warnings: string[] = [];
-    const readable = new Set<number>();
-    for (const page of text.pages) {
-        const content = normalizeText(page.text);
-        if (content) {
-            readable.add(page.num);
-            blocks.push({ kind: 'text', text: content, pageNumber: page.num });
-        }
-    }
-    try {
-        const tables = await parser.getTable();
-        for (const page of tables.pages)
-            for (const [index, table] of page.tables.entries())
-                blocks.push(...tableBlocks(table, page.num, index, undefined, true));
-    }
-    catch {
-        warnings.push('Some table structures could not be extracted. Check original PDF pages.');
-    }
-    if (readable.size < pageCount)
-        warnings.push(`${pageCount - readable.size} page(s) had no extractable text. Configure OCR for scanned pages.`);
-    return { pageCount, parser: 'pdf-parse-2', blocks, warnings };
 }
 function normalizeLayout(result: LayoutResult, pageCount: number): ParsedDocument {
     const blocks: Block[] = [];
@@ -162,25 +136,7 @@ async function azureParse(bytes: Buffer, pageCount: number, signal: AbortSignal)
     }
 }
 export async function parsePdf(bytes: Buffer, signal: AbortSignal): Promise<ParsedDocument> {
-    const parser = new PDFParse({ data: new Uint8Array(bytes) });
-    try {
-        const info = await parser.getInfo();
-        if (info.total < 1 || info.total > policy.maxPages)
-            throw invalid(`Upload a PDF with 1–${policy.maxPages} pages.`, 'PAGE_LIMIT');
-        if (signal.aborted)
-            throw signal.reason;
-        return config.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT ? await azureParse(bytes, info.total, signal) : await localParse(parser, info.total);
-    }
-    catch (e) {
-        if (e instanceof PasswordException)
-            throw invalid('Remove password protection before uploading.', 'PDF_ENCRYPTED');
-        if (e instanceof AppError)
-            throw e;
-        if (signal.aborted)
-            throw new AppError(503, 'PARSER_TIMEOUT', 'Document processing timed out.', true);
-        throw invalid('This PDF could not be parsed. Verify the file or try a different copy.', 'PDF_UNREADABLE');
-    }
-    finally {
-        await parser.destroy().catch(() => { });
-    }
+    return withPdf(bytes, signal, (file, dir, pageCount) => config.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT
+        ? azureParse(bytes, pageCount, signal)
+        : parseLocalFile(file, dir, pageCount, signal));
 }

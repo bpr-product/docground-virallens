@@ -17,11 +17,12 @@
     "worker": "tsx apps/worker/src/worker.ts",
     "migrate": "tsx packages/database/migrate.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w @docground/web",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test tests/core.test.ts",
     "build": "npm run build -w @docground/web",
     "start": "docker compose up --build",
     "migrate:local": "tsx --env-file=.env packages/database/migrate.ts",
-    "test:live": "node --env-file-if-exists=.env --experimental-strip-types --test tests/live/*.test.ts"
+    "test:live": "node --env-file-if-exists=.env --experimental-strip-types --test tests/live/*.test.ts",
+    "test:parser": "node --experimental-strip-types --test tests/parser.test.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "^3.0.0",
@@ -32,7 +33,6 @@
     "express-rate-limit": "^8.0.0",
     "helmet": "^8.0.0",
     "multer": "^2.0.2",
-    "pdf-parse": "^2.4.5",
     "pg": "^8.16.0",
     "pino": "^9.6.0",
     "zod": "^4.1.0"
