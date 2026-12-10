@@ -1,6 +1,7 @@
 export class AppError extends Error {
-  constructor(public status: number, public code: string, message: string, public retryable = false) {
-    super(message); this.name = 'AppError';
+  readonly status: number; readonly code: string; readonly retryable: boolean;
+  constructor(status: number, code: string, message: string, retryable = false) {
+    super(message); this.name = 'AppError'; this.status=status; this.code=code; this.retryable=retryable;
   }
 }
 export const notFound = () => new AppError(404, 'NOT_FOUND', 'This resource is unavailable.');

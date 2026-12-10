@@ -1,0 +1,59 @@
+import { createHash,randomUUID } from 'node:crypto';
+import { forUser,lockWorkspace,bumpRevision } from '../database/db.ts';
+import type { Tx } from '../database/db.ts';
+import { consume } from '../database/usage.ts';
+import { policy } from '../core/policy.ts';
+import { AppError,conflict,invalid,notFound } from '../core/errors.ts';
+import { storageKey,putFile } from '../providers/storage.ts';
+export interface DocumentRow {id:string;name:string;status:string;activeVersionId:string|null;pendingVersionId:string|null;versionId:string|null;versionNumber:number|null;versionStatus:string|null;pageCount:number|null;byteSize:string|null;warnings:string[];errorCode:string|null;createdAt:string;updatedAt:string}
+const libraryQuery=`SELECT d.id,d.name,d.status,d.active_version_id AS "activeVersionId",d.pending_version_id AS "pendingVersionId",v.id AS "versionId",v.number AS "versionNumber",v.status AS "versionStatus",v.page_count AS "pageCount",v.byte_size AS "byteSize",coalesce(v.warnings,'[]') AS warnings,v.error_code AS "errorCode",d.created_at AS "createdAt",d.updated_at AS "updatedAt" FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=coalesce(d.pending_version_id,d.active_version_id)`;
+export async function listDocuments(userId:string){return forUser(userId,async(tx)=>{const {rows}=await tx.query<DocumentRow>(`${libraryQuery} ORDER BY d.created_at DESC,d.id LIMIT $1`,[policy.maxDocuments]);return rows;});}
+export async function getDocument(userId:string,id:string){return forUser(userId,async(tx)=>{const {rows:[doc]}=await tx.query<DocumentRow>(`${libraryQuery} WHERE d.id=$1`,[id]);if(!doc)throw notFound();return doc;});}
+export async function listVersions(userId:string,id:string){return forUser(userId,async(tx)=>{const {rowCount}=await tx.query('SELECT id FROM docground.documents WHERE id=$1 AND status<>\'deleting\'',[id]);if(!rowCount)throw notFound();const {rows}=await tx.query('SELECT id,number,status,page_count AS "pageCount",warnings,created_at AS "createdAt" FROM docground.versions WHERE document_id=$1 ORDER BY number DESC',[id]);return rows;});}
+export function validPdf(bytes:Buffer,name:string){if(bytes.length===0||bytes.length>policy.uploadBytes)throw new AppError(413,'FILE_SIZE','Upload a PDF between 1 byte and 50 MB.');if(!/\.pdf$/i.test(name)||!bytes.subarray(0,1024).includes(Buffer.from('%PDF-')))throw new AppError(415,'UNSUPPORTED_FILE','Only valid PDF files are supported.');}
+function safeName(name:string){return name.replace(/[\x00-\x1f\x7f/\\]/g,'_').trim().slice(0,255)||'Document.pdf';}
+export async function invalidateDocument(tx:Tx,documentId:string){
+ // Remove whole affected chats, including follow-up questions derived from earlier answers.
+ await tx.query(`DELETE FROM docground.conversations c WHERE $1=ANY(c.document_ids) OR EXISTS(SELECT 1 FROM docground.messages m JOIN docground.message_dependencies md ON md.message_id=m.id AND md.workspace_id=m.workspace_id JOIN docground.versions v ON v.id=md.version_id AND v.workspace_id=md.workspace_id WHERE m.conversation_id=c.id AND m.workspace_id=c.workspace_id AND v.document_id=$1)`,[documentId]);
+}
+export async function uploadDocument(userId:string,file:{originalname:string;buffer:Buffer},replaceId:string|undefined,requestId:string){
+ const name=safeName(file.originalname);validPdf(file.buffer,name);const checksum=createHash('sha256').update(file.buffer).digest('hex');
+ const reservation=await forUser(userId,async(tx,workspaceId)=>{
+  await lockWorkspace(tx,workspaceId);
+  const {rows:[existing]}=await tx.query<{id:string;document_id:string;checksum:string;status:string}>(`SELECT id,document_id,checksum,status FROM docground.versions WHERE upload_request_id=$1`,[requestId]);
+  if(existing){if(existing.checksum!==checksum||(replaceId&&existing.document_id!==replaceId))throw conflict('This request ID is already used for a different upload.');if(existing.status==='uploading')throw conflict('This upload is already in progress.');return{workspaceId,documentId:existing.document_id,versionId:existing.id,key:'',existing:true};}
+  await consume(tx,workspaceId,'upload',policy.uploadRequestsPerHour);
+  const {rows:[usage]}=await tx.query<{bytes:string;documents:string}>(`SELECT (SELECT coalesce(sum(byte_size),0) FROM docground.versions)::text AS bytes,(SELECT count(*) FROM docground.documents)::text AS documents`);
+  if(Number(usage?.bytes??0)+file.buffer.length>policy.workspaceBytes)throw new AppError(429,'STORAGE_LIMIT','Workspace storage limit reached. Delete unused documents.');
+  const documentId=replaceId??randomUUID();const versionId=randomUUID();let number=1;
+  if(replaceId){const {rows:[doc]}=await tx.query<{status:string;pending_version_id:string|null}>(`SELECT status,pending_version_id FROM docground.documents WHERE id=$1`,[replaceId]);if(!doc||doc.status==='deleting')throw notFound();if(doc.pending_version_id||!['ready','partial'].includes(doc.status))throw conflict('Finish or restore the current document update before replacing it.');const {rows:[v]}=await tx.query<{number:number}>(`SELECT coalesce(max(number),0)+1 AS number FROM docground.versions WHERE document_id=$1`,[documentId]);number=v?.number??1;}
+  else{if(Number(usage?.documents??0)>=policy.maxDocuments)throw new AppError(429,'DOCUMENT_LIMIT','Workspace document limit reached.');await tx.query(`INSERT INTO docground.documents(id,workspace_id,name,status) VALUES($1,$2,$3,'uploading')`,[documentId,workspaceId,name]);}
+  const key=storageKey(workspaceId,documentId,versionId);
+  await tx.query(`INSERT INTO docground.versions(id,workspace_id,document_id,number,storage_key,checksum,byte_size,status,upload_request_id) VALUES($1,$2,$3,$4,$5,$6,$7,'uploading',$8)`,[versionId,workspaceId,documentId,number,key,checksum,file.buffer.length,requestId]);
+  await tx.query(`UPDATE docground.documents SET pending_version_id=$2,updated_at=now() WHERE id=$1`,[documentId,versionId]);
+  // Reservation and expiry job are atomic. If the upload process crashes, the worker removes any orphan.
+  await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,available_at) VALUES($1,$2,$3,'expire_upload',now()+($4*interval '1 minute'))`,[workspaceId,documentId,versionId,policy.uploadExpiryMinutes]);
+  return{workspaceId,documentId,versionId,key,existing:false};
+ });
+ if(reservation.existing)return{documentId:reservation.documentId,versionId:reservation.versionId,status:'accepted'};
+ try{await putFile(reservation.key,file.buffer);}catch{
+  // Do not delete the reservation here: a timed-out remote write may still exist. Expiry will reconcile it.
+  throw new AppError(503,'STORAGE_UNAVAILABLE','Upload could not be confirmed. Try again with a new upload; incomplete files are cleaned automatically.',true);
+ }
+ const accepted=await forUser(userId,async(tx,workspaceId)=>{
+  await lockWorkspace(tx,workspaceId);
+  const {rows:[doc]}=await tx.query<{active_version_id:string|null;pending_version_id:string|null;status:string}>(`SELECT active_version_id,pending_version_id,status FROM docground.documents WHERE id=$1`,[reservation.documentId]);
+  const {rows:[version]}=await tx.query<{status:string}>(`SELECT status FROM docground.versions WHERE id=$1`,[reservation.versionId]);
+  if(!doc||doc.status==='deleting'||doc.pending_version_id!==reservation.versionId||version?.status!=='uploading')return false;
+  if(doc.active_version_id){await tx.query(`UPDATE docground.versions SET status='suspended' WHERE id=$1`,[doc.active_version_id]);await invalidateDocument(tx,reservation.documentId);await bumpRevision(tx,workspaceId);}
+  await tx.query(`UPDATE docground.versions SET status='queued' WHERE id=$1`,[reservation.versionId]);
+  await tx.query(`UPDATE docground.documents SET status=$2,updated_at=now() WHERE id=$1`,[reservation.documentId,doc.active_version_id?'updating':'processing']);
+  await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind) VALUES($1,$2,$3,'ingest')`,[workspaceId,reservation.documentId,reservation.versionId]);return true;
+ });
+ if(!accepted)throw conflict('The document changed during upload. The incomplete upload will be removed.');
+ return{documentId:reservation.documentId,versionId:reservation.versionId,status:'queued'};
+}
+export async function retryDocument(userId:string,id:string){return forUser(userId,async(tx,workspaceId)=>{await lockWorkspace(tx,workspaceId);const {rows:[doc]}=await tx.query<{pending_version_id:string|null;active_version_id:string|null;status:string}>(`SELECT pending_version_id,active_version_id,status FROM docground.documents WHERE id=$1`,[id]);if(!doc)throw notFound();if(doc.status==='deleting'){await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,kind) VALUES($1,$2,'purge') ON CONFLICT DO NOTHING`,[workspaceId,id]);return{status:'deleting'};}if(doc.status!=='failed'||!doc.pending_version_id)throw conflict('Only a failed document can be retried.');await tx.query(`UPDATE docground.versions SET status='queued',error_code=NULL WHERE id=$1 AND status='failed'`,[doc.pending_version_id]);await tx.query(`UPDATE docground.documents SET status=$2,updated_at=now() WHERE id=$1`,[id,doc.active_version_id?'updating':'processing']);await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind) VALUES($1,$2,$3,'ingest') ON CONFLICT DO NOTHING`,[workspaceId,id,doc.pending_version_id]);return{status:'queued'};});}
+export async function restoreDocument(userId:string,id:string){return forUser(userId,async(tx,workspaceId)=>{await lockWorkspace(tx,workspaceId);const {rows:[doc]}=await tx.query<{active_version_id:string|null;pending_version_id:string|null;status:string}>(`SELECT active_version_id,pending_version_id,status FROM docground.documents WHERE id=$1`,[id]);if(!doc)throw notFound();if(doc.status!=='failed'||!doc.active_version_id||!doc.pending_version_id)throw conflict('No previous version can be restored.');const {rows:[old]}=await tx.query<{status:string}>(`UPDATE docground.versions SET status=CASE WHEN jsonb_array_length(warnings)>0 THEN 'partial' ELSE 'ready' END WHERE id=$1 AND status='suspended' RETURNING status`,[doc.active_version_id]);if(!old)throw conflict('The previous version is unavailable.');await tx.query(`UPDATE docground.documents SET pending_version_id=NULL,status=$2,updated_at=now() WHERE id=$1`,[id,old.status]);await bumpRevision(tx,workspaceId);return{status:old.status};});}
+export async function deleteDocument(userId:string,id:string){return forUser(userId,async(tx,workspaceId)=>{await lockWorkspace(tx,workspaceId);const {rows:[doc]}=await tx.query<{status:string}>(`SELECT status FROM docground.documents WHERE id=$1`,[id]);if(!doc)throw notFound();if(doc.status!=='deleting'){await invalidateDocument(tx,id);await tx.query(`UPDATE docground.documents SET status='deleting',active_version_id=NULL,pending_version_id=NULL,updated_at=now() WHERE id=$1`,[id]);await tx.query(`UPDATE docground.jobs SET status='cancelled',lease_token=NULL,lease_until=NULL WHERE document_id=$1 AND kind='ingest' AND status IN ('queued','running')`,[id]);await bumpRevision(tx,workspaceId);}await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,kind) VALUES($1,$2,'purge') ON CONFLICT DO NOTHING`,[workspaceId,id]);return{status:'deleting'};});}
+export async function authorizedFile(userId:string,id:string,versionId?:string){return forUser(userId,async(tx)=>{const {rows:[file]}=await tx.query<{name:string;key:string;size:string;versionId:string}>(`SELECT d.name,v.storage_key AS key,v.byte_size AS size,v.id AS "versionId" FROM docground.documents d JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND ($2::uuid IS NULL OR v.id=$2)`,[id,versionId??null]);if(!file)throw notFound();return file;});}
