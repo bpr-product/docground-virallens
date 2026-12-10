@@ -3,8 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "workspaces": ["apps/web"],
-  "engines": {"node": ">=22.16.0"},
+  "workspaces": [
+    "apps/web"
+  ],
+  "engines": {
+    "node": ">=22.16.0"
+  },
   "scripts": {
     "dev:api": "tsx --env-file=.env apps/api/src/server.ts",
     "dev:worker": "tsx --env-file=.env apps/worker/src/worker.ts",
@@ -15,7 +19,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w @docground/web",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "build": "npm run build -w @docground/web",
-    "start": "docker compose up --build"
+    "start": "docker compose up --build",
+    "migrate:local": "tsx --env-file=.env packages/database/migrate.ts",
+    "test:live": "node --env-file-if-exists=.env --experimental-strip-types --test tests/live/*.test.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "^3.0.0",
