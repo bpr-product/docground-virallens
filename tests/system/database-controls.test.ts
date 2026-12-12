@@ -198,6 +198,17 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
                 assert.equal(follow.answer.status,'answered');
                 assert.match(follow.answer.claims[0]!.text,/15,750 INR/);
                 assert.equal(Number((await meter('cloudflare'))?.calls??0),before);
+                const groqBefore=Number((await meter('groq'))?.calls??0);
+                for(const question of ['Do we have any motor relay documents?','Give me the relay documents']){
+                    const found=await ask(users[0]!,all.id,question,randomUUID());
+                    assert.equal(found.answer.status,'answered');
+                    assert.equal(found.answer.contextRole,'discovery');
+                    assert.equal(found.answer.claims.length,1);
+                    assert.match(found.answer.claims[0]!.text,/Parts\.pdf/);
+                    assert.equal(found.answer.citations[0]?.chunkId,partChunk);
+                }
+                assert.equal(Number((await meter('cloudflare'))?.calls??0),before);
+                assert.equal(Number((await meter('groq'))?.calls??0),groqBefore);
                 await forUser(users[1]!,async(tx,ws)=>assert.deepEqual(await retrieveStructuredRateEvidence(tx,ws,null,null,'TX-840'),[]));
                 await forUser(users[0]!,async(tx,ws)=>{
                     await lockWorkspace(tx,ws);

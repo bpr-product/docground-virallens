@@ -9,7 +9,7 @@ import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, prop
 import { abstain, coverageMode, screenEvidence, evidenceFirstQuestion,libraryWideQuestion } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
-import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence } from './retrieval.ts';
+import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence,retrieveDocumentSearch } from './retrieval.ts';
 import { structuredRateTarget,structuredRateAnswer,uniquelyLocatedRateDocument } from './structured-rates.ts';
 import { answerCoverageNotes } from './coverage.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, documentSummaryScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
@@ -18,6 +18,8 @@ import { intentInput, routeFromIntent, plannedReference, attributedReply, conver
 import { queryLibraryBatch } from './library-query.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
+import { documentSearchTopic,literalDocumentMatches } from './document-search.ts';
+import { extractionWarnings } from '../documents/health.ts';
 import { InFlightAnswers } from './in-flight.ts';
 import { currentHistory } from './history.ts';
 import { withChatAdmission } from '../providers/ai-gateway.ts';
@@ -120,8 +122,20 @@ async function answerQuestion(userId: string, id: string, question: string, requ
                 if(answer)structured={answer,documentId:target.document.id,versionId:target.document.versionId};
             }
         }
+        let documentSearch:Answer|undefined;
+        if(route.kind==='discovery'&&documentSearchTopic(question)){
+            const selection=contentScope(question,docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id})),history,c.documentIds,'independent');
+            if(!selection.clarify){
+                const rows=await retrieveDocumentSearch(tx,ws,selection.scope,route.topic);
+                documentSearch=literalDocumentMatches(route.topic,rows);
+                if(documentSearch){
+                    const uncertain=docs.filter(d=>documentSearch!.citations.some(c=>c.documentId===d.id)&&extractionWarnings(d.warnings).length);
+                    if(uncertain.length)documentSearch={...documentSearch,explanation:documentSearch.explanation+' Extraction may be incomplete in '+uncertain.map(d=>d.name).join(', ')+'.'};
+                }
+            }
+        }
         const accepted=route.kind==='content'&&!structured&&!unitPriceIntent(question)?await libraryRecords(tx,ws,c.documentIds):[];
-        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,accepted,replies,history,structured};
+        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,accepted,replies,history,structured,documentSearch};
     });
     if(snapshot.kind==='existing')return snapshot.existing;
     const documentContext=snapshot.docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id}));
@@ -131,7 +145,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     const directContent=route.kind==='content'&&!directSummary&&evidenceFirstQuestion(question);
     const plan=route.kind==='content'&&!snapshot.structured&&!directSummary&&!directContent&&!listedUnitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
     if(plan)route=routeFromIntent(plan);
-    const reference=directContent?'independent' as const:plannedReference(plan);
+    const reference=directContent||(route.kind==='discovery'&&documentSearchTopic(question))?'independent' as const:plannedReference(plan);
     const chosenHistory=referenceHistory(plan,snapshot.history);
     const resolution=(snapshot.structured?{scope:[snapshot.structured.documentId],clarify:false}:undefined)??directSummary??((route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false});
     const effectiveScope=resolution.scope;
@@ -145,7 +159,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         partialCount:selected.filter(d=>d.status==='partial'||(['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding)).length,
         hasVectors:selected.some(d=>d.has_vectors),
         unavailableCount:selected.filter(d=>!['ready','partial'].includes(d.status)).length};
-    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,evidenceFirst:directContent,structuredRate:!!snapshot.structured,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
+    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,evidenceFirst:directContent,structuredRate:!!snapshot.structured,literalDocumentSearch:!!snapshot.documentSearch,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
     trace('ask.scope',{conversationId:id,revision:start.revision,selectedDocumentIds:start.scope,effectiveDocumentIds:start.effectiveScope,clarificationRequired:start.clarify,ready:start.ready,partialCount:start.partialCount,unavailableCount:start.unavailableCount,historyCount:start.history.length});
     let answer: Answer = abstain();
     let dependencies: string[] = [];
@@ -168,6 +182,11 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         trace('answer.structured_rate',{claims:answer.claims.length,citations:answer.citations.length});
     }
     else if (start.clarify) answer = clarifyDocument();
+    else if(start.documentSearch){
+        answer=start.documentSearch;
+        dependencies=[...new Set(answer.citations.map(c=>c.versionId))];
+        trace('discovery.literal_completed',{matched:answer.claims.length,citations:answer.citations.length});
+    }
     else if (!start.ready) answer = abstain('There are no searchable documents in this conversation yet. Upload a PDF and wait until processing completes.');
     else {
         // Conversation context is deterministic and version-scoped; the question

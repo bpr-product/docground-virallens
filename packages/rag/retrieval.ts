@@ -20,6 +20,20 @@ export async function retrieveStructuredRateEvidence(tx:Tx,workspaceId:string,sc
     if(result.rows.length>64)return null;
     return result.rows.map((row,i)=>({...row,id:'E'+(i+1)}));
 }
+/** Literal document search does not need embeddings or a generation call.
+ * All candidates use the same current-version and workspace eligibility
+ * predicate as normal retrieval. Require all query words, not a broad OR. */
+export async function retrieveDocumentSearch(tx:Tx,workspaceId:string,scope:string[]|null,topic:string):Promise<Evidence[]>{
+    const sql=`WITH matching AS (${source} AND (
+        c.search_vector @@ plainto_tsquery('simple',$5) OR
+        to_tsvector('english',c.content) @@ plainto_tsquery('english',$5)
+    )), ranked AS (
+        SELECT *,row_number() OVER(PARTITION BY "documentId" ORDER BY (length(content)>=40) DESC,
+        GREATEST(ts_rank_cd(to_tsvector('simple',content),plainto_tsquery('simple',$5)),ts_rank_cd(to_tsvector('english',content),plainto_tsquery('english',$5))) DESC,ordinal,id) AS pos FROM matching
+    ) SELECT * FROM ranked WHERE pos<=6 ORDER BY pos,"documentId",ordinal,id LIMIT 120`;
+    const result=await tx.query<Hit>(sql,[workspaceId,scope,activeModels.embedding,activeModels.dimensions,topic]);
+    return result.rows.map((r,i)=>({...r,id:'E'+(i+1)}));
+}
 export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[]|null, originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = [], plannedMode:'document'|'page'|null=null): Promise<Evidence[]> {
     const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions];
     const requestedMode=coverageMode(originalQuery,searchableCount)??plannedMode;

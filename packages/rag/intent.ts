@@ -4,6 +4,7 @@ import { trace } from '../core/trace.ts';
 import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type HistoryTurn, type Route } from './routing.ts';
 import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,decodeAdditionalLibraryQueries,catalogTaskKey,type LibraryQuery } from './library-query.ts';
 import { documentRequest } from './document-requests.ts';
+import { documentSearchTopic } from './document-search.ts';
 
 export const intents = ['content','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','provenance','social','recall','capability','original_file_metadata','clarify','outside_scope'] as const;
 export const intentDomains=['catalog','document','attribution','conversation','application','clarification'] as const;
@@ -289,5 +290,7 @@ export function initialRoute(question:string):Route{
     if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))return route;
     if(route.kind==='guidance'&&isCapabilityQuestion(question))return route;
     if(route.kind==='provenance')return route;
+    const topic=documentSearchTopic(question);
+    if(topic&&(route.kind==='content'||route.kind==='discovery'))return {kind:'discovery',topic};
     return {kind:'content'};
 }
