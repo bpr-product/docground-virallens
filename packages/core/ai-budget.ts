@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { AppError } from './errors.ts';
 import { freeHosting, policy } from './policy.ts';
-import type { AiProvider } from '../providers/ai-models.ts';
+import type { CallProvider } from '../providers/ai-models.ts';
 
 export type WorkKind = 'chat' | 'ingest';
 export type CallKind = 'generation' | 'embedding';
@@ -22,6 +22,11 @@ export const aiPolicy = Object.freeze({
     ingestReserveNeurons: intSetting('DOCGROUND_AI_INGEST_RESERVE_NEURONS', 300, 0, 1000),
     dailyTokens: intSetting('DOCGROUND_AI_DAILY_TOKENS', 2000000, 10000, 100000000),
     workspaceTokens: intSetting('DOCGROUND_AI_WORKSPACE_TOKENS', 500000, 10000, 100000000),
+    // Conservative limits within the published GPT-OSS Free allocation.
+    groqDailyTokens: intSetting('DOCGROUND_GROQ_DAILY_TOKENS',160000,1000,200000),
+    groqWorkspaceTokens: intSetting('DOCGROUND_GROQ_WORKSPACE_TOKENS',50000,1000,200000),
+    groqMinuteTokens: intSetting('DOCGROUND_GROQ_MINUTE_TOKENS',7500,1000,8000),
+    groqDailyCalls: 800, groqMinuteCalls: 25, groqEvidenceTokens: 2400,
     chats: intSetting('DOCGROUND_AI_CHAT_CONCURRENCY', freeHosting ? 2 : 6, 1, 32),
     calls: intSetting('DOCGROUND_AI_CALL_CONCURRENCY', freeHosting ? 3 : 8, 1, 40),
     ingestCalls: freeHosting ? 1 : 2,
@@ -50,8 +55,8 @@ export function embeddingEstimate(values: string[]): CallEstimate {
 // Rates from Cloudflare Workers AI pricing for the two pinned models, checked
 // 2026-12-12. Integer milli-neurons avoid rounding drift. OpenAI uses tokens
 // (milli-tokens) instead, not a fabricated dollar price. Never mix units.
-export function chargeMilli(provider: AiProvider, kind: CallKind, usage: TokenUsage): number {
-    if (provider === 'openai') return (usage.input + usage.output) * 1000;
+export function chargeMilli(provider: CallProvider, kind: CallKind, usage: TokenUsage): number {
+    if (provider !== 'cloudflare') return (usage.input + usage.output) * 1000;
     const n = kind === 'embedding' ? usage.input * 1075 : usage.input * 26668 + usage.output * 204805;
     return Math.max(1, Math.ceil(n / 1000));
 }
@@ -66,7 +71,8 @@ export function readProviderUsage(value: unknown, kind: CallKind): TokenUsage | 
     if(typeof output!=='number')return undefined;
     return validUsage(v.prompt_tokens ?? v.input_tokens ?? v.inputTokens ?? (kind === 'embedding' ? v.tokens ?? v.total_tokens : undefined),output);
 }
-export function budgetLimits(provider: AiProvider, kind: WorkKind) {
+export function budgetLimits(provider: CallProvider, kind: WorkKind) {
+    if(provider==='groq')return {global:aiPolicy.groqDailyTokens*1000,workspace:Math.min(aiPolicy.groqDailyTokens,aiPolicy.groqWorkspaceTokens)*1000};
     const total = (provider==='cloudflare'?aiPolicy.dailyNeurons:aiPolicy.dailyTokens)*1000;
     const workspace = Math.min(total,(provider==='cloudflare'?aiPolicy.workspaceNeurons:aiPolicy.workspaceTokens)*1000);
     const reserve = provider==='cloudflare'?Math.min(Math.floor(total/5),aiPolicy.ingestReserveNeurons*1000):Math.floor(total/20);
@@ -75,7 +81,7 @@ export function budgetLimits(provider: AiProvider, kind: WorkKind) {
 export const budgetError = () => new AppError(503, 'AI_BUDGET_EXHAUSTED', 'Today’s shared AI allowance is currently reserved or used. Try again later or use library information and previously verified answers.', true);
 export const busyError = () => new AppError(429, 'AI_BUSY', 'Other document questions are being processed. Please retry shortly.', true);
 export const deadlineError = () => new AppError(503, 'AI_DEADLINE', 'This question exceeded its processing time budget. Try a more specific question.', true);
-export type Work = {workspaceId: string; kind: WorkKind; deadline: number; signal: AbortSignal; calls: number; input: number; output: number};
+export type Work = {workspaceId: string; kind: WorkKind; deadline: number; signal: AbortSignal; calls: number; input: number; output: number;generationProvider?:CallProvider};
 const workContext = new AsyncLocalStorage<Work>();
 export function runInWork<T>(workspaceId: string, kind: WorkKind, fn: () => Promise<T>, external?: AbortSignal): Promise<T> {
     const timeout=AbortSignal.timeout(aiPolicy.requestMs);
@@ -106,14 +112,17 @@ export function callSignal(work:Work, external?:AbortSignal):AbortSignal {
     return AbortSignal.any([work.signal,timeout,...(external?[external]:[])]);
 }
 export type Circuit = {failures:number; until:Date|null};
-export function nextCircuit(previous: Circuit, code: string | null, now: Date): Circuit {
+export function nextCircuit(previous: Circuit, code: string | null, now: Date, retryAfterMs?:number): Circuit {
+    const delay=(fallback:number)=>Math.max(fallback,Math.min(86400000,retryAfterMs??0));
+    // 4006 is an account restriction, not proof of a particular reset time.
+    if(code==='AI_PROVIDER_LIMIT')return {failures:3,until:new Date(+now+delay(300000))};
     if(code===null)return {failures:0,until:null};
     if(code==='AI_QUOTA_EXHAUSTED'){
         const midnight=new Date(now);midnight.setUTCHours(24,0,0,0);
         return {failures:3,until:midnight};
     }
     if(code==='AI_AUTHORIZATION_FAILED'||code==='AI_MODEL_UNAVAILABLE')return {failures:3,until:new Date(+now+300000)};
-    if(code==='AI_RATE_LIMITED')return {failures:3,until:new Date(+now+15000)};
+    if(code==='AI_RATE_LIMITED')return {failures:3,until:new Date(+now+delay(15000))};
     if(code==='AI_SERVICE_UNAVAILABLE'||code==='AI_CALL_TIMEOUT'){
         const failures=Math.min(3,previous.failures+1);
         return {failures,until:failures>=3?new Date(+now+30000):null};
@@ -121,5 +130,5 @@ export function nextCircuit(previous: Circuit, code: string | null, now: Date): 
     return previous; // malformed model JSON is not an infrastructure outage
 }
 export function isWorkerAdmissionError(error: unknown): boolean {
-    return error instanceof AppError && ['AI_BUSY','AI_BUDGET_EXHAUSTED','AI_CIRCUIT_OPEN','AI_QUOTA_EXHAUSTED','AI_RATE_LIMITED'].includes(error.code);
+    return error instanceof AppError && ['AI_BUSY','AI_BUDGET_EXHAUSTED','AI_CIRCUIT_OPEN','AI_QUOTA_EXHAUSTED','AI_RATE_LIMITED','AI_PROVIDER_LIMIT'].includes(error.code);
 }

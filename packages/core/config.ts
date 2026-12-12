@@ -6,6 +6,8 @@ const schema = z.object({
     OPENAI_API_KEY: z.string().min(1).optional(),
     CLOUDFLARE_ACCOUNT_ID: z.string().regex(/^[a-f0-9]{32}$/i).optional(),
     CLOUDFLARE_API_TOKEN: z.string().min(1).optional(),
+    GROQ_API_KEY: z.string().min(1).optional(),
+    GROQ_FREE_ZDR_CONFIRMED: z.enum(['0','1']).default('0'),
     AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT: z.string().url().optional(),
     AZURE_DOCUMENT_INTELLIGENCE_KEY: z.string().min(1).optional(),
     STORAGE_PROVIDER: z.enum(['azure', 'supabase']).default('azure'),
@@ -26,7 +28,10 @@ export const config = {
     ...parsed,
     BLOB_CONNECTION_STRING: parsed.BLOB_CONNECTION_STRING ?? (parsed.NODE_ENV === 'development' ? localBlob : undefined),
 };
+/** Optional backup requires operator confirmation of Free plan and ZDR. */
+export const groqBackupEnabled = config.AI_PROVIDER==='cloudflare' && config.GROQ_FREE_ZDR_CONFIRMED==='1' && !!config.GROQ_API_KEY;
 export function requireServices() {
+    if(config.GROQ_FREE_ZDR_CONFIRMED==='1'&&!groqBackupEnabled)throw new Error('Groq backup requires Cloudflare primary and a server-side GROQ_API_KEY.');
     if (process.env.DOCGROUND_FREE_HOSTING === '1' && (config.AI_PROVIDER !== 'cloudflare' || config.STORAGE_PROVIDER !== 'supabase' || config.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT))
         throw new Error('Free hosting requires Cloudflare AI, Supabase storage and local PDF parsing.');
     if (config.AI_PROVIDER === 'openai' && !config.OPENAI_API_KEY)

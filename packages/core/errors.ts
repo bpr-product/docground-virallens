@@ -2,12 +2,14 @@ export class AppError extends Error {
     readonly status: number;
     readonly code: string;
     readonly retryable: boolean;
-    constructor(status: number, code: string, message: string, retryable = false) {
+    readonly retryAfterMs?: number;
+    constructor(status: number, code: string, message: string, retryable = false, retryAfterMs?:number) {
         super(message);
         this.name = 'AppError';
         this.status = status;
         this.code = code;
         this.retryable = retryable;
+        if(typeof retryAfterMs==='number'&&Number.isSafeInteger(retryAfterMs)&&retryAfterMs>0)this.retryAfterMs=Math.min(retryAfterMs,86400000);
     }
 }
 export const notFound = () => new AppError(404, 'NOT_FOUND', 'This resource is unavailable.');

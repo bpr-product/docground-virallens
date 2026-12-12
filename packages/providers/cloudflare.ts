@@ -1,6 +1,7 @@
 import { aiModels } from './ai-models.ts';
-import { badProviderResponse, extractProviderCodes, providerError } from './provider-errors.ts';
+import { badProviderResponse, extractProviderCodes, providerError, retryDelay, safeProviderCodes } from './provider-errors.ts';
 import { AppError } from '../core/errors.ts';
+import { trace } from '../core/trace.ts';
 import { readProviderUsage, type TokenUsage } from '../core/ai-budget.ts';
 
 type Options = { accountId: string; token: string; timeoutMs: number; fetcher?: typeof fetch };
@@ -32,8 +33,11 @@ export class CloudflareAI {
             });
             let data: unknown;
             try { data = await response.json(); } catch { if (!response.ok) throw providerError(response.status); throw badProviderResponse(); }
-            if (!response.ok || object(data).success === false)
-                throw providerError(response.ok ? undefined : response.status, extractProviderCodes(data));
+            if (!response.ok || object(data).success === false){
+                const codes=extractProviderCodes(data),retryAfterMs=retryDelay(response.headers.get('retry-after'));
+                trace('ai.provider_rejected',{provider:'cloudflare',httpStatus:response.status,providerCodes:safeProviderCodes(codes),retryAfterMs});
+                throw providerError(response.ok ? undefined : response.status,codes,retryAfterMs);
+            }
             return data;
         } catch (error) {
             if (error instanceof AppError) throw error;
