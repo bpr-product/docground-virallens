@@ -3,6 +3,7 @@ import type { Answer, Citation, MetadataSource } from '../core/contracts.ts';
 import { needsQuestionContext } from './evidence.ts';
 import type { SemanticReference } from './intent.ts';
 import type { LibraryQuery } from './library-query.ts';
+import { documentRequest, isPlainUploadList, matchDocumentAlias } from './document-requests.ts';
 export type Route = { kind: 'content' | 'guidance' | 'provenance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string } | { kind:'library_query';query:LibraryQuery;additionalQueries?:LibraryQuery[] };
 export type DocumentContext = { id: string; name: string; versionId: string | null; status: string };
 export type HistoryTurn = { question: string; answer: string; status?: Answer['status']; contextRole?: Answer['contextRole']; citations?: Citation[]; sources: { documentId: string; versionId: string; documentName: string }[] };
@@ -73,6 +74,9 @@ export function routeQuestion(question: string): Route {
     if (isCapabilityQuestion(question) || /^(?:thanks(?: a lot| so much)?|thank you(?: so much)?|great thanks|okay thanks|ok thanks|bye|goodbye|see you)(?: please)?$/i.test(libraryQuestion(question))) return { kind: 'guidance' };
     if (isProvenanceQuestion(question)) return { kind: 'provenance' };
     if (inventoryRequest(question)) return { kind: 'metadata', field: 'inventory' };
+    if (isPlainUploadList(question)) return {kind:'metadata',field:'list'};
+    const request=documentRequest(question);
+    if(request&&request.kind!=='summary')return {kind:'metadata',field:request.kind};
     // Library activity is not a question about revisions described inside a PDF.
     if (/^(?:(?:any|what(?: are| is)?|show(?: me)?|list) (?:the )?(?:recent |latest |new )?(?:updates?|updated|changes?|activity) (?:on|to|in|for|of|with) (?:my |the |our |uploaded )?(?:documents?|files?|pdfs?|reports?)|(?:which|what) (?:of )?(?:my |the )?(?:documents?|files?|pdfs?|reports?) (?:have been |were |are )?(?:recently )?(?:updated|replaced)|(?:any|are there any) (?:new|updated|recently uploaded) (?:documents?|files?|pdfs?|reports?))$/i.test(libraryQuestion(question))) return { kind: 'metadata', field: 'updates' };
     if (/^(?:open|show|view) (?:the )?(?:supporting |previous |answer )?(?:citations|sources)$/i.test(q)) return { kind: 'guidance' };
@@ -134,15 +138,20 @@ function namedDocuments(question: string, docs: DocumentContext[]): {named: Docu
         if(pattern.test(remaining)){named.push(doc);remaining=remaining.replace(pattern,' ');}
         else if(named.some(d=>d.name.toLowerCase()===doc.name.toLowerCase()))named.push(doc);
     }
-    const unknown=/\.pdf\b/i.test(remaining);
-    // Short names are useful only when explicitly described as a document and
-    // matched to a unique filename stem/prefix. Do not guess arbitrary aliases.
+    let unknown=/\.pdf\b/i.test(remaining);
+    // An operation's label is not a fabricated filename. Resolve it against
+    // the real catalog using exact tokens and tightly bounded spelling errors.
+    // Bare unmatched summary topics remain content questions, not file aliases.
     if(!unknown && !named.length) {
-        const alias=remaining.match(/\b(?:the|my|about|in|from)\s+([\p{L}\p{N}][\p{L}\p{N}_-]{3,})\s+(?:document|report|file|pdf)\b/iu)?.[1];
+        const request=documentRequest(question);
+        const target=request?.target;
+        const legacy=remaining.match(/\b(?:the|my|this|that|about|in|from)\s+([\p{L}\p{N}][\p{L}\p{N}_-]{3,})\s+(?:document|report|file|pdf)\b/iu)?.[1];
+        const alias=target?.kind==='alias'?target.text:legacy;
         if(alias) {
-            const matches=docs.filter(d=>d.name.replace(/\.pdf$/i,'').split(/[_.\s-]+/)[0]?.toLowerCase()===alias.toLowerCase());
+            const matches=matchDocumentAlias(alias,docs);
             if(matches.length===1)named.push(matches[0]!);
             else if(matches.length>1)return {named:[],unknown:false,ambiguous:true};
+            else if((request&&target?.kind==='alias'&&(request.kind!=='summary'||target.explicitDocument))||legacy)unknown=true;
         }
     }
     return {named,unknown,ambiguous:new Set(named.map(d=>d.name.toLowerCase())).size!==named.length};
@@ -156,15 +165,56 @@ export function resolveDocument(question: string, docs: DocumentContext[], histo
     // Do not resolve an unknown explicitly supplied PDF to the previous document.
     if (/\b[^\s]+\.pdf\b/i.test(question)) return undefined;
     if (scope?.length === 1&&!options.strict) return docs.find(d => d.id === scope[0]);
-    if (semanticReference ? semanticReference!=='independent' : needsQuestionContext(question)) {
+    const request=documentRequest(question);
+    if (semanticReference ? semanticReference!=='independent' : needsQuestionContext(question)||request?.target.kind==='reference') {
         const recent = recentSources(history, docs,options);
         if (recent.length||options.strict) return recent.length === 1 ? recent[0] : undefined;
+    }
+    // A singleton is sufficient for a file-level operation, but cannot silently
+    // replace an explicitly missing/obsolete subject from a previous turn.
+    if(docs.length===1&&request?.target.kind==='reference'){
+        const last=latestDocumentSubject(history);
+        if(last){
+            const names=namedDocuments(last.question,docs);
+            if(names.unknown||names.ambiguous||last.status==='invalidated'||
+                last.sources.some(s=>!docs.some(d=>d.id===s.documentId&&d.versionId===s.versionId))||
+                (last.contextRole==='discovery'&&!last.sources.length))return undefined;
+        }
     }
     return docs.length === 1 ? docs[0] : undefined;
 }
 const documentReference = /\b(?:that|this|those|these|same|previous)\s+(?:property|report|document|pdf|file|product|item|material|component|policy|project|system|service|price|rate|measurement|process)\b/i;
 const multiDocument = /\b(?:all|every|both|other|different|another|multiple|across)\s+(?:the\s+|my\s+|uploaded\s+)?(?:documents?|reports?|pdfs?|files?|properties)\b/i;
 export type ContentScope = { scope: string[] | null; clarify: boolean };
+function latestDocumentSubject(history:HistoryTurn[]):HistoryTurn|undefined {
+    return [...history].reverse().find(t=>{
+        if(t.status==='guidance'||t.contextRole==='auxiliary'||t.contextRole==='provenance')return false;
+        const route=routeQuestion(t.question);
+        return !!t.contextRole||!(route.kind==='guidance'||route.kind==='provenance'||(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field)));
+    });
+}
+/** A summary of a file is different from a summary of a previous topic.
+ * Use the server-owned subject after a file-level result, an explicit label,
+ * or an unambiguous singleton with no competing reference. Keep ordinary
+ * topic summaries and genuinely ambiguous requests in the semantic planner. */
+export function documentSummaryScope(question:string,docs:DocumentContext[],history:HistoryTurn[],scope:string[]|null):ContentScope|undefined {
+    const request=documentRequest(question);
+    if(request?.kind!=='summary')return;
+    const selected=scope===null?docs:docs.filter(d=>scope.includes(d.id));
+    const names=namedDocuments(question,selected);
+    if(names.unknown||names.ambiguous)return {scope,clarify:true};
+    if(names.named.length===1)return {scope:[names.named[0]!.id],clarify:false};
+    if(request.target.kind!=='reference')return;
+    const prior=recentTurn(history,selected,{sourceFocus:true});
+    if(!request.target.explicitDocument){
+        if(prior&&prior.status!=='metadata'&&prior.contextRole!=='discovery')return;
+        const latest=latestDocumentSubject(history);
+        if(!prior&&latest&&(latest.status!=='clarification_required'||!documentRequest(latest.question)))return;
+        if(!prior&&selected.length!==1)return;
+    }
+    const target=resolveDocument(question,selected,history,scope);
+    return target?{scope:[target.id],clarify:false}:{scope,clarify:true};
+}
 /** Resolve on server-owned current references, not an LLM's rewritten question.
  * Unresolved singular references must not search unrelated documents. */
 export function contentScope(question: string, docs: DocumentContext[], history: HistoryTurn[], original: string[] | null, semanticReference?:SemanticReference, options:ReferenceOptions={}): ContentScope {

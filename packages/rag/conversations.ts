@@ -10,7 +10,7 @@ import { abstain, coverageMode, screenEvidence } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
-import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
+import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, documentSummaryScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn, Route } from './routing.ts';
 import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute, referenceHistory } from './intent.ts';
 import { queryLibraryBatch } from './library-query.ts';
@@ -105,16 +105,16 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     });
     if(snapshot.kind==='existing')return snapshot.existing;
     const documentContext=snapshot.docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id}));
-    // Keep exact, recognized application operations and unambiguous SKU-rate
-    // requests cheap. All other natural-language content requests are planned
-    // BEFORE retrieval, even with an empty library; this is not a RAG fallback.
-    const plan=route.kind==='content'&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
+    // A whole-file summary of an already resolved document needs no generated
+    // history index. The answer itself still requires fresh PDF evidence.
+    const directSummary=route.kind==='content'?documentSummaryScope(question,documentContext,snapshot.history,snapshot.scope):undefined;
+    const plan=route.kind==='content'&&!directSummary&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
     if(plan)route=routeFromIntent(plan);
     const reference=plannedReference(plan);
     const chosenHistory=referenceHistory(plan,snapshot.history);
-    const resolution=(route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false};
+    const resolution=directSummary??((route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false});
     const effectiveScope=resolution.scope;
-    const turn=route.kind==='content'&&!resolution.clarify?contextualTurn(question,documentContext,chosenHistory.turns,effectiveScope,reference):undefined;
+    const turn=route.kind==='content'&&!directSummary&&!resolution.clarify?contextualTurn(question,documentContext,chosenHistory.turns,effectiveScope,reference):undefined;
     const selected=snapshot.docs.filter(d=>effectiveScope===null||effectiveScope.includes(d.id));
     if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding))
         throw new AppError(409,'REINDEX_REQUIRED','A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
@@ -126,7 +126,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         partialCount:selected.filter(d=>d.status==='partial').length,
         partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id),
         unavailableCount:selected.filter(d=>!['ready','partial'].includes(d.status)).length};
-    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,reference:plan?.reference,referenceTurn:plan?.turn});
+    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
     trace('ask.scope',{conversationId:id,revision:start.revision,selectedDocumentIds:start.scope,effectiveDocumentIds:start.effectiveScope,clarificationRequired:start.clarify,ready:start.ready,partialCount:start.partialCount,unavailableCount:start.unavailableCount,historyCount:start.history.length});
     let answer: Answer = abstain();
     let dependencies: string[] = [];
@@ -151,10 +151,10 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         // cannot be silently replaced by a failed LLM rewrite.
         const context = contextualQuestion(question,start.turn);
         const query = route.kind === 'discovery' ? route.topic : plannedQuery(question,context.query,plan);
-        const prompt=plannedPrompt(context.prompt,plan);
-        const plannedMode=plannedCoverage(plan,start.ready);
+        const prompt=directSummary?context.prompt+'\nServer resolved the subject to the selected PDF. Summarize its purpose, main sections, key rules, and important exceptions using current evidence across its pages, not the prior chat.':plannedPrompt(context.prompt,plan);
+        const plannedMode=directSummary?'page':plannedCoverage(plan,start.ready);
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
-        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,{...activeModels,generation:activeGenerationIdentity},!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
+        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,{...activeModels,generation:activeGenerationIdentity},!!directSummary||!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
         const vectorKey=queryEmbeddingKey(query,start.revision,start.effectiveScope,activeModels.embedding);
         const cached=await forUser(userId,async(tx,ws)=>{
             if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
@@ -199,7 +199,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             checkDeadline();
             if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:proposeDocumentMatches,verify:verifyClaims,review:reviewClaims});
             else{
-                const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:plan?.mode,originalQuestion:question,previous:start.turn,resolved:!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
+                const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:directSummary?'overview':plan?.mode,originalQuestion:question,previous:start.turn,resolved:!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
                 answer=result.answer;
                 // Semantic intent reuse requires independently proven unit price
                 // and one unambiguous source. Other questions use exact cache only.
