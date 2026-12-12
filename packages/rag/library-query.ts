@@ -1,5 +1,6 @@
 import type { Answer, MetadataSource } from '../core/contracts.ts';
 import type { LibraryRow } from './routing.ts';
+import { AppError } from '../core/errors.ts';
 
 export const libraryOperations=['list','count','sum','min','max'] as const;
 export const libraryMetrics=['name','pages','size','uploaded','version_uploaded','version','status'] as const;
@@ -9,6 +10,27 @@ export type LibraryQuery={
     operation:typeof libraryOperations[number];metric:typeof libraryMetrics[number];
     filter:typeof libraryFilters[number];order:typeof libraryOrders[number];limit:number;
 };
+/** A compact flat protocol keeps the constrained generator from silently
+ * dropping nested arrays. The model never supplies SQL, IDs or record values.
+ * Extra operations share the same resolved subject scope but have their own
+ * field, filter, order and limit. */
+export function decodeAdditionalLibraryQueries(value:string|undefined):LibraryQuery[]{
+    const invalid=():never=>{throw new AppError(503,'AI_INVALID_RESPONSE','Invalid additional catalog operations. Use up to two operation:metric:filter:order:limit tuples separated by semicolons.',true);};
+    if(value===undefined||value==='')return [];
+    if(typeof value!=='string'||value.length>180)return invalid();
+    const tasks=value.split(';');
+    if(tasks.length>2)return invalid();
+    return tasks.map(task=>{
+        const parts=task.split(':');
+        if(parts.length!==5)return invalid();
+        const [operation,metric,filter,order,rawLimit]=parts;
+        if(!libraryOperations.includes(operation as LibraryQuery['operation'])||!libraryMetrics.includes(metric as LibraryQuery['metric'])||!libraryFilters.includes(filter as LibraryQuery['filter'])||!libraryOrders.includes(order as LibraryQuery['order'])||!rawLimit||!/^(?:0|[1-9][0-9]?)$|^100$/.test(rawLimit)||(operation==='sum'&&!['pages','size'].includes(metric!)))return invalid();
+        return {operation:operation as LibraryQuery['operation'],metric:metric as LibraryQuery['metric'],filter:filter as LibraryQuery['filter'],order:order as LibraryQuery['order'],limit:Number(rawLimit)};
+    });
+}
+export function catalogTaskKey(operation:LibraryQuery['operation'],metric:LibraryQuery['metric']):string{
+    return operation+':'+(operation==='count'?'name':metric);
+}
 const ready=(r:LibraryRow)=>['ready','partial'].includes(r.status);
 function includes(r:LibraryRow,filter:LibraryQuery['filter']):boolean{
     switch(filter){
@@ -104,4 +126,22 @@ export function queryLibrary(query:LibraryQuery,rows:LibraryRow[],now=new Date()
         selected.forEach(r=>add(rowText(r,query.metric)));
     }
     return {...base,contextRole:subjects.length?'discovery':'auxiliary',subjectSources:subjects.map(r=>({documentId:r.id,versionId:r.versionId!,documentName:r.name}))};
+}
+
+/** All results use the same authenticated snapshot. Do not combine rankings
+ * into an invented score, assume missing values, or confuse records used to
+ * calculate results with the actual subjects of the answer. */
+export function queryLibraryBatch(queries:LibraryQuery[],rows:LibraryRow[],now=new Date()):Answer{
+    if(!queries.length||queries.length>3)throw new AppError(500,'INTENT_EXECUTION_MISMATCH','Invalid catalog operation count.');
+    if(queries.length===1)return queryLibrary(queries[0]!,rows,now);
+    const results=queries.map(q=>queryLibrary(q,rows,now));
+    const sources=new Map<string,MetadataSource>();
+    const subjects=new Map<string,NonNullable<Answer['subjectSources']>[number]>();
+    for(const answer of results){
+        for(const source of answer.metadataSources??[])sources.set(JSON.stringify([source.documentId,source.versionId,source.field]),source);
+        for(const subject of answer.subjectSources??[])subjects.set(JSON.stringify([subject.documentId,subject.versionId]),subject);
+    }
+    return {status:'metadata',claims:results.flatMap(a=>a.claims),citations:[],metadataSources:[...sources.values()],
+        explanation:results[0]!.explanation+' Each requested operation was evaluated separately over the selected library records.',
+        contextRole:subjects.size?'discovery':'auxiliary',subjectSources:[...subjects.values()]};
 }

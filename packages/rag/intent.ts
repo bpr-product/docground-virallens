@@ -1,7 +1,7 @@
 import type { Answer } from '../core/contracts.ts';
 import { AppError } from '../core/errors.ts';
 import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type HistoryTurn, type Route } from './routing.ts';
-import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,type LibraryQuery } from './library-query.ts';
+import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,decodeAdditionalLibraryQueries,catalogTaskKey,type LibraryQuery } from './library-query.ts';
 
 export const intents = ['content','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','provenance','social','recall','capability','original_file_metadata','clarify','outside_scope'] as const;
 export const intentDomains=['catalog','document','attribution','conversation','application','clarification'] as const;
@@ -14,6 +14,8 @@ export type IntentPlan = {
     intent: typeof intents[number]; reference: typeof references[number]; mode: AnswerMode;
     query: string; reply: string; turn: number; quote: string;
     libraryOperation:LibraryQuery['operation'];libraryMetric:LibraryQuery['metric'];libraryFilter:LibraryQuery['filter'];libraryOrder:LibraryQuery['order'];libraryLimit:number;
+    /** Flat bounded list of additional catalog operations; empty for other intents. */
+    libraryExtra?:string;
 };
 export type ConversationReply = {question: string; answer: Answer};
 
@@ -50,6 +52,12 @@ export function validateIntent(plan: IntentPlan,input?:IntentInput): IntentPlan 
         || (plan.intent==='recall'&&(!plan.turn||!plan.quote.trim())))
         throw new AppError(503,'AI_INVALID_RESPONSE','The conversation planner returned an invalid operation. Please retry.',true);
     if(input&&plan.turn>input.turns.length)throw new AppError(503,'AI_INVALID_RESPONSE','The selected conversation turn is not present in the current history.',true);
+    const extra=decodeAdditionalLibraryQueries(plan.libraryExtra);
+    if(extra.length&&(plan.intent!=='library_query'||plan.quote.trim()))throw new AppError(503,'AI_INVALID_RESPONSE','Additional catalog operations require a metadata-only library query. Clarify unsupported content/record combinations.',true);
+    if(extra.length){
+        const tasks=[primaryLibraryQuery(plan),...extra].map(q=>JSON.stringify(q));
+        if(new Set(tasks).size!==tasks.length)throw new AppError(503,'AI_INVALID_RESPONSE','Duplicate catalog operations are not allowed.',true);
+    }
     if(plan.intent==='library_query'){
         // A document set is selected from actual catalog records unless the
         // user explicitly supplies a condition about PDF subject matter.
@@ -93,11 +101,39 @@ export function referenceHistory(plan:IntentPlan|undefined,history:HistoryTurn[]
     return {turns:picked?[{...picked,contextRole:picked.contextRole==='provenance'?'discovery':picked.contextRole}]:[],explicit:true};
 }
 
+function primaryLibraryQuery(plan:IntentPlan):LibraryQuery{
+    return {operation:plan.libraryOperation,metric:plan.libraryMetric,filter:plan.libraryFilter,order:plan.libraryOrder,limit:plan.libraryLimit};
+}
+/** A second independent model pass identifies actual requested operation/metric
+ * pairs. Domain agreement alone cannot prove that a compound plan is complete.
+ * The review cannot add operations or read records; it can only reject a plan. */
+export function validateCatalogCoverage(plan:IntentPlan,requirements:string):void{
+    const invalid=(reason:string):never=>{throw new AppError(503,'AI_INVALID_RESPONSE',reason,true);};
+    if(intentDomain(plan)!=='catalog'){
+        if(requirements!=='')invalid('Non-catalog review must leave catalog requirements empty.');
+        return;
+    }
+    if(typeof requirements!=='string'||!requirements.trim()||requirements.length>120)invalid('Independently identify the requested catalog operations and metrics.');
+    const allowed=new Set(libraryOperations.flatMap(op=>libraryMetrics.filter(metric=>op!=='sum'||metric==='pages'||metric==='size').map(metric=>catalogTaskKey(op,metric))));
+    const requested=requirements.split(',').map(x=>x.trim());
+    if(requested.length>7||requested.some(x=>!allowed.has(x)))invalid('Catalog review must identify valid operation:metric pairs, including count:name.');
+    let provided:string[];
+    if(plan.intent==='library_query')provided=[primaryLibraryQuery(plan),...decodeAdditionalLibraryQueries(plan.libraryExtra)].map(q=>catalogTaskKey(q.operation,q.metric));
+    else if(plan.intent==='inventory')provided=['list:name','list:pages','list:status','count:name'];
+    else if(plan.intent==='updates')provided=['list:name','list:version','list:version_uploaded','list:status','count:name'];
+    else provided=['list:'+plan.intent];
+    const missing=requested.filter(task=>!provided.includes(task));
+    if(missing.length)invalid('The plan omits requested catalog operations: '+[...new Set(missing)].join(', ')+'. Use one typed operation per requested result.');
+}
 export function routeFromIntent(plan: IntentPlan): Route {
     switch(plan.intent){
         case 'content': return {kind:'content'};
         case 'provenance': return {kind:'provenance'};
-        case 'library_query':return plan.quote.trim()?{kind:'discovery',topic:plan.quote.trim()}:{kind:'library_query',query:{operation:plan.libraryOperation,metric:plan.libraryMetric,filter:plan.libraryFilter,order:plan.libraryOrder,limit:plan.libraryLimit}};
+        case 'library_query':{
+            if(plan.quote.trim())return {kind:'discovery',topic:plan.quote.trim()};
+            const additionalQueries=decodeAdditionalLibraryQueries(plan.libraryExtra);
+            return {kind:'library_query',query:primaryLibraryQuery(plan),...(additionalQueries.length?{additionalQueries}:{})};
+        }
         case 'inventory': case 'updates':
         case 'uploaded': case 'version_uploaded': case 'status': case 'pages': case 'size':
             return {kind:'metadata',field:plan.intent};
