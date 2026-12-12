@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,resolveDocument,metadataAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
 import {answerFromEvidence,reviewedSubset} from '../packages/rag/answering.ts';
-import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,validateCatalogCoverage,validateIntentReview,type IntentPlan} from '../packages/rag/intent.ts';
+import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,validateCatalogCoverage,validateIntentReview,canonicalIntent,resolveIntentPlan,type IntentPlan} from '../packages/rag/intent.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
@@ -381,4 +381,34 @@ test('public errors do not expose internal model protocol details',()=>{
     const envelope=problem(error,'synthetic-reference');
     assert.equal(envelope.code,'AI_INVALID_RESPONSE');assert.equal(envelope.requestId,'synthetic-reference');assert.equal(envelope.retryable,true);
     assert.doesNotMatch(envelope.detail,/catalog requirements/);assert.match(error.message,/catalog requirements/);
+});
+
+test('evidence-first planning cannot be vetoed by irrelevant catalog fields or a speculative reviewer',async()=>{
+    for(const question of ['give me the roofing measurments','What is the expiry duration of an OAuth access token?','Show the warranty requirements','List the quantities specified for each room']){
+        let reviews=0;
+        const input=intentInput(question,docs,[]);
+        const plan=await resolveIntentPlan(input,{plan:async()=>semanticPlan({query:question,libraryMetric:'pages',libraryExtra:'max:pages:all:desc:0',quote:'irrelevant',turn:8}),review:async()=>{reviews++;return {domain:'catalog',verdict:'revise',feedback:'wrong',catalogRequirements:'list:pages'};}});
+        assert.equal(plan.intent,'content');assert.equal(plan.turn,0);assert.equal(plan.libraryExtra,'');assert.equal(reviews,0);
+        assert.equal(routeFromIntent(plan).kind,'content');assert.ok(plannedQuery(question,question,plan).includes(question));
+    }
+});
+test('non-evidence actions still require independent operation completeness; ambiguity is a normal reply',async()=>{
+    const input=intentInput('What are the file sizes and page counts?',docs,[]);
+    const plan=semanticPlan({intent:'library_query',libraryMetric:'size'});
+    let calls=0;
+    const result=await resolveIntentPlan(input,{plan:async()=>{calls++;return plan;},review:async()=>({domain:'catalog',verdict:'accept',feedback:'',catalogRequirements:'list:size,list:pages'})});
+    assert.equal(calls,2);assert.equal(result.intent,'clarify');assert.equal(conversationReply(result,[]).status,'clarification_required');
+    const good=await resolveIntentPlan(input,{plan:async()=>({...plan,libraryExtra:'list:pages:all:asc:0'}),review:async()=>({domain:'catalog',verdict:'accept',feedback:'',catalogRequirements:'list:size,list:pages'})});
+    assert.equal(routeFromIntent(good).kind,'library_query');
+    const mixed=await resolveIntentPlan(input,{plan:async()=>plan,review:async()=>({domain:'document',verdict:'revise',feedback:'ambiguous',catalogRequirements:''})});
+    assert.match(mixed.reply,/inside your PDFs/);
+});
+test('valid active topical predicates are not silently normalized into catalog operations and provider errors remain errors',async()=>{
+    const input=intentInput('Which files discuss roof geometry?',docs,[]);
+    const candidate=semanticPlan({intent:'library_query',quote:'unrequested topic'});
+    assert.equal(canonicalIntent(candidate).quote,'unrequested topic');
+    const result=await resolveIntentPlan(input,{plan:async()=>candidate,review:async()=>{throw Error('Invalid plan cannot reach execution');}});
+    assert.equal(result.intent,'clarify');
+    await assert.rejects(resolveIntentPlan(input,{plan:async()=>{throw new AppError(503,'AI_PROVIDER_LIMIT','limited',true);},review:async()=>{throw Error('unexpected');}}),{code:'AI_PROVIDER_LIMIT'});
+    await assert.rejects(resolveIntentPlan(input,{plan:async()=>{throw new AppError(503,'AI_INVALID_RESPONSE','invalid transport schema',true);},review:async()=>{throw Error('unexpected');}}),{code:'AI_INVALID_RESPONSE'});
 });

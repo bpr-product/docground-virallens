@@ -46,6 +46,8 @@ try{
         assert.ok(fields.has('File size (bytes)')&&fields.has('Page count'));
         const comparison=compound.answer.claims.map(c=>c.text).join(' ');assert.match(comparison,/file size|bytes/i);assert.match(comparison,/page count|pages/i);assert.match(comparison,/highest|largest|most/i);
         pass('compound_catalog_coverage');
+        const measurements=await ask(b,all,'give me the roofing measurments','evidence_first_measurements');
+        assert.equal(measurements.answer.status,'answered');assert.ok(measurements.answer.citations.length&&measurements.answer.citations.every(c=>c.versionId===bv.versionId));assert.match(measurements.answer.claims.map(c=>c.text).join(' '),/420|6\/12|60/);pass('measurements_not_catalog');
         const expiry=await ask(b,all,'What is the expiry duration of an OAuth access token?','semantic_document_duration');
         assert.equal(expiry.answer.status,'answered');assert.ok(expiry.answer.citations.length&&expiry.answer.citations.every(c=>c.versionId===bv.versionId));assert.match(expiry.answer.claims.map(c=>c.text).join(' ').replaceAll(',',''),/3600|one hour|1 hour|60 minutes/i);assert.ok(expiry.answer.citations.some(c=>/3,?600 seconds/.test(c.quote)));pass('document_duration_not_catalog');
         const topic=await ask(b,all,'Which files discuss roofing?','semantic_content_selection');

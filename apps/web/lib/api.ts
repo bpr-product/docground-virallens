@@ -109,6 +109,7 @@ export type Citation = {
 export type Answer = {
     status: 'answered' | 'insufficient_evidence' | 'conflicting_evidence' | 'clarification_required' | 'guidance' | 'metadata' | 'invalidated';
     invalidationReason?: 'replaced' | 'deleted';
+    clarificationKind?:'document';
     claims: {
         text: string;
         citationIds: string[];
