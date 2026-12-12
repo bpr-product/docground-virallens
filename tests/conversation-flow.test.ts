@@ -2,12 +2,14 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
 import {answerFromEvidence,reviewedSubset} from '../packages/rag/answering.ts';
-import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,type IntentPlan} from '../packages/rag/intent.ts';
+import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,type IntentPlan} from '../packages/rag/intent.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
 import {AppError} from '../packages/core/errors.ts';
 import {formatLibraryText,claimMarkers} from '../apps/web/lib/answer-details.ts';
+import {queryLibrary} from '../packages/rag/library-query.ts';
+import type {LibraryRow} from '../packages/rag/routing.ts';
 import type {Answer,AnswerDraft,Citation} from '../packages/core/contracts.ts';
 const docs:DocumentContext[]=[{id:'catalog',name:'RidgeLine_FieldOps_v1.pdf',versionId:'v3',status:'ready'},{id:'policy',name:'employee policy.pdf',versionId:'v1',status:'ready'},{id:'roof',name:'Roof.pdf',versionId:'v2',status:'partial'}];
 const row:Evidence={id:'E1',chunkId:'catalog-chunk',documentId:'catalog',versionId:'v3',documentName:docs[0]!.name,pageNumber:3,kind:'table',extractionMethod:'pdf_text',content:'Section: Material catalog: West region\nTable 1, row 3\nSKU: RF-240\nMaterial: Roofing sheet B\nUnit: sheet\nUnit price (INR): 1,450'};
@@ -127,13 +129,10 @@ test('natural money questions validate explicit equations containing currency to
     assert.equal(checkExplicitCalculations('What would 3 units cost?',['3 × EUR 2.35 = EUR 7.05']),true);
 });
 
-test('standalone introductions and session help work without documents; mixed questions still search',()=>{
-    for(const q of ['my name is xyz','Hello, my name is Bala Pradeep!','what we can do today ?','What can we do today?','How do we get started?','How are you?','Okay']) {
-        assert.equal(routeQuestion(q).kind,'guidance',q);
-        const a=guidanceFor(q);assert.equal(a.status,'guidance');assert.equal(a.citations.length,0);assert.ok(a.explanation);
-    }
-    assert.match(guidanceFor('my name is xyz').explanation,/Nice to meet you, xyz/);
-    for(const q of ['My name is listed where?','My name is xyz and what is the price of RF-240?','What can we do today according to the report?','What is my name in the document?','Which document contains roof measurements?']) assert.notEqual(routeQuestion(q).kind,'guidance',q);
+test('open-ended social and help wording uses the semantic planner instead of question-specific hardcoded replies',()=>{
+    for(const q of ['my name is xyz','I go by Priya','what we can do today ?','How are you?','What do you suggest I try here?','Thanks, what is RF-240 priced at?','When did I upload this and what does the report contain?'])assert.equal(initialRoute(q).kind,'content',q);
+    assert.deepEqual(initialRoute('How many documents do I have?'),{kind:'metadata',field:'count'});
+    assert.equal(initialRoute('What can you do?').kind,'guidance');
 });
 test('source attribution uses the previous saved citations and preserves original content context',()=>{
     for(const q of ['from which document you get this ?','Which document did you get this from?','Where did you get that information?','Which pages did you use?','Show me the sources for your previous answer','Which file is this from?']) assert.equal(routeQuestion(q).kind,'provenance',q);
@@ -161,7 +160,7 @@ test('source attribution preserves all pages and all documents, including partia
     }
 });
 
-const semanticPlan=(overrides:Partial<IntentPlan>={}):IntentPlan=>({intent:'content',reference:'independent',mode:'direct',query:'',reply:'',turn:0,quote:'',...overrides});
+const semanticPlan=(overrides:Partial<IntentPlan>={}):IntentPlan=>({intent:'content',reference:'independent',mode:'direct',query:'',reply:'',turn:0,quote:'',libraryOperation:'list',libraryMetric:'name',libraryFilter:'all',libraryOrder:'asc',libraryLimit:0,...overrides});
 test('semantic planner has no PDF text or database identifiers and resolves typed operations, not canned questions',()=>{
     const a:Answer={status:'answered',claims:[{text:'Private PDF fact: 1450',citationIds:[citation.id]}],citations:[citation],explanation:''};
     const input=intentInput('What is the implication?',docs,[{question:'What does this mean?',answer:a}]);
@@ -215,4 +214,31 @@ test('broad analysis retains independently supported claims after bounded repair
     assert.equal(compared.answer.status,'insufficient_evidence');
     const remapped=reviewedSubset({status:'answered',claims:[{text:'a',citationIds:['a']},{text:'b',citationIds:['b']}],citations:[{...citation,id:'a',claimIndex:0},{...citation,id:'b',claimIndex:1}],explanation:''},[false,true]);
     assert.deepEqual(remapped.claims.map(c=>c.text),['b']);assert.equal(remapped.citations[0]!.claimIndex,0);
+});
+
+test('semantic independence prevents an incidental follow-up phrase from pinning a new subject',()=>{
+    assert.deepEqual(contentScope('What about employee benefits?',docs,[previous],null,'independent'),{scope:null,clarify:false});
+    assert.equal(contextualTurn('What about employee benefits?',docs,[previous],null,'independent'),undefined);
+    assert.equal(contentScope('Explain Missing.pdf',docs,[previous],null,'independent').clarify,true);
+});
+test('library operations handle filtering, sorting, aggregate uncertainty and ties without a model or SQL generation',()=>{
+    const rows:LibraryRow[]=docs.map((d,i)=>({...d,firstUploadedAt:'2026-12-01T00:00:00Z',versionUploadedAt:'2026-12-0'+(i+1)+'T00:00:00Z',pageCount:i===1?null:11,byteSize:i===1?null:String(100*(i+1)),versionNumber:i+1}));
+    const query={operation:'count',metric:'name',filter:'partial',order:'asc',limit:0} as const;
+    const a=queryLibrary(query,rows);assert.match(a.claims[0]!.text,/1 partially searchable document/);assert.equal(a.citations.length,0);assert.ok(a.metadataSources?.some(s=>s.versionId==='v1'));
+    const total=queryLibrary({...query,operation:'sum',metric:'pages',filter:'all'},rows);
+    assert.match(total.claims[0]!.text,/Known total: 22 pages/);assert.match(total.claims[1]!.text,/exact total is not available/);
+    const max=queryLibrary({...query,operation:'max',metric:'pages',filter:'all'},rows);
+    assert.equal(max.claims.length,4);assert.match(max.claims[0]!.text,/among recorded values/);
+    const latest=queryLibrary({...query,operation:'list',metric:'version_uploaded',filter:'all',order:'desc',limit:1},rows);
+    assert.equal(latest.claims.length,2);assert.match(latest.claims[1]!.text,/Roof\.pdf/);
+    const p=semanticPlan({intent:'library_query',libraryOperation:'sum',libraryMetric:'pages'});
+    assert.deepEqual(routeFromIntent(validateIntent(p)),{kind:'library_query',query:{operation:'sum',metric:'pages',filter:'all',order:'asc',limit:0}});
+    assert.throws(()=>validateIntent({...p,libraryMetric:'status'}),/invalid operation/);
+});
+test('attribution to library records must not jump to a preceding PDF answer',()=>{
+    const a:Answer={status:'answered',claims:[{text:previous.answer,citationIds:[citation.id]}],citations:[citation],explanation:''};
+    const metadata:Answer={status:'metadata',claims:[{text:'3 documents',citationIds:[]}],citations:[],explanation:'library',contextRole:'auxiliary'};
+    const provenance:Answer={...a,contextRole:'provenance'};
+    assert.equal(attributedReply([{question:previous.question,answer:a},{question:'count files',answer:metadata}]),metadata);
+    assert.equal(attributedReply([{question:previous.question,answer:a},{question:'from where?',answer:provenance}]),a);
 });
