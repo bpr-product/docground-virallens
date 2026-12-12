@@ -11,7 +11,8 @@ import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn, Route } from './routing.ts';
-import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage } from './intent.ts';
+import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute } from './intent.ts';
+import { queryLibrary } from './library-query.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
 import { InFlightAnswers } from './in-flight.ts';
@@ -69,7 +70,7 @@ export function ask(userId: string, id: string, question: string, requestId: str
         // Social, metadata and explicit application-override requests never
         // consume AI admission slots. Existing request-ID recovery is checked
         // before admission, including when a different process saved the answer.
-        const route=routeQuestion(question);
+        const route=initialRoute(question);
         if(isGreeting(question)||isApplicationOverride(question)||route.kind==='metadata'||route.kind==='guidance'||route.kind==='provenance')return answerQuestion(userId,id,question,requestId);
         const preflight=await forUser(userId,async(tx,ws)=>{await conversation(tx,id);return {ws,existing:await prior(tx,id,requestId,question)};});
         if(preflight.existing)return preflight.existing;
@@ -80,7 +81,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     const receivedAt = Date.now();
     trace('ask.received', { conversationId: id, clientRequestId: requestId, questionChars: question.length, question: traceContent(question) });
     const override=isApplicationOverride(question);
-    let route:Route = isGreeting(question)||override ? { kind: 'guidance' } : routeQuestion(question);
+    let route:Route = isGreeting(question)||override ? { kind: 'guidance' } : initialRoute(question);
     const snapshot = await forUser(userId, async (tx, ws) => {
         const revision = await lockWorkspace(tx, ws);
         const c = await conversation(tx, id);
@@ -105,7 +106,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     const plan=route.kind==='content'&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies)):undefined;
     if(plan)route=routeFromIntent(plan);
     const reference=plannedReference(plan);
-    const resolution=route.kind==='content'?contentScope(question,documentContext,snapshot.history,snapshot.scope,reference):{scope:snapshot.scope,clarify:false};
+    const resolution=(route.kind==='content'||route.kind==='library_query')?contentScope(question,documentContext,snapshot.history,snapshot.scope,reference):{scope:snapshot.scope,clarify:false};
     const effectiveScope=resolution.scope;
     const turn=route.kind==='content'&&!resolution.clarify?contextualTurn(question,documentContext,snapshot.history,effectiveScope,reference):undefined;
     const selected=snapshot.docs.filter(d=>effectiveScope===null||effectiveScope.includes(d.id));
@@ -136,7 +137,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         trace('provenance.completed', { status:answer.status, citations:answer.citations.length, dependencies:dependencies.length });
     }
     // Metadata is read and saved atomically below. No embedding or LLM is needed.
-    else if (route.kind === 'metadata') { /* handled in commit */ }
+    else if (route.kind === 'metadata' || route.kind==='library_query') { /* handled in commit */ }
     else if (start.clarify) answer = clarifyDocument();
     else if (!start.ready) answer = abstain('There are no searchable documents in this conversation yet. Upload a PDF and wait until processing completes.');
     else {
@@ -147,7 +148,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const prompt=plannedPrompt(context.prompt,plan);
         const plannedMode=plannedCoverage(plan,start.ready);
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
-        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,activeModels,!!start.turn||!!reference,plan?JSON.stringify([plan.mode,query]):''):null;
+        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,activeModels,!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
         const vectorKey=queryEmbeddingKey(query,start.revision,start.effectiveScope,activeModels.embedding);
         const cached=await forUser(userId,async(tx,ws)=>{
             if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
@@ -221,20 +222,22 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const existing = await prior(tx, id, requestId, question);
         if (existing)
             return existing;
-        if (route.kind === 'metadata') {
-            const rows = await traced('metadata.read', { field: route.field }, () => libraryRecords(tx, ws, start.scope));
-            const target = ['count','list','inventory','updates'].includes(route.field) ? undefined : resolveDocument(question, rows, start.history, start.scope,reference);
-            answer = metadataAnswer(route.field, rows, target?.id);
+        if (route.kind === 'metadata' || route.kind==='library_query') {
+            const field=route.kind==='metadata'?route.field:'library_query';
+            const rows=await traced('metadata.read',{field},()=>libraryRecords(tx,ws,route.kind==='library_query'?start.effectiveScope:start.scope));
+            const target=route.kind==='metadata'&&!['count','list','inventory','updates'].includes(route.field)?resolveDocument(question,rows,start.history,start.scope,reference):undefined;
+            answer=route.kind==='metadata'?metadataAnswer(route.field,rows,target?.id):start.clarify?clarifyDocument():queryLibrary(route.query,rows);
             // Metadata is a point-in-time record. Unlike PDF citations, it can describe a failed upload.
             // Every returned record is tied to a current, accepted version, so existing deletion and
             // replacement invalidation also removes metadata answers which name that document.
             dependencies = [...new Set((answer.metadataSources ?? []).map(source => source.versionId))];
-            trace('metadata.completed', { field: route.field, documentCount: rows.length, targetDocumentId: target?.id, dependencies: dependencies.length, status: answer.status });
+            trace('metadata.completed', { field, documentCount: rows.length, targetDocumentId: target?.id, dependencies: dependencies.length, status: answer.status });
         } else {
             const { rowCount } = await tx.query(`SELECT v.id FROM docground.versions v JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.active_version_id=v.id WHERE v.id=ANY($1::uuid[]) AND v.status IN ('ready','partial') AND d.status IN ('ready','partial')`, [dependencies]);
             if (rowCount !== dependencies.length) throw conflict('Source information is no longer current. Please ask again.');
         }
-        if(route.kind==='provenance'||(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field)))answer={...answer,contextRole:'auxiliary'};
+        if(route.kind==='provenance')answer={...answer,contextRole:'provenance'};
+        else if((route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))||route.kind==='library_query')answer={...answer,contextRole:'auxiliary'};
         else if(route.kind==='discovery')answer={...answer,contextRole:'discovery'};
         const { rows: [m] } = await tx.query<Message>(`INSERT INTO docground.messages(workspace_id,conversation_id,request_id,question,answer,knowledge_revision) VALUES($1,$2,$3,$4,$5,$6) RETURNING ${messageFields}`, [ws, id, requestId, question, JSON.stringify(answer), revision]);
         if (!m)
