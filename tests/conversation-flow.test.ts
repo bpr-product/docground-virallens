@@ -242,3 +242,14 @@ test('attribution to library records must not jump to a preceding PDF answer',()
     assert.equal(attributedReply([{question:previous.question,answer:a},{question:'count files',answer:metadata}]),metadata);
     assert.equal(attributedReply([{question:previous.question,answer:a},{question:'from where?',answer:provenance}]),a);
 });
+
+test('computed library results provide only the selected subjects to follow-ups while retaining full audit dependencies',()=>{
+    const rows:LibraryRow[]=docs.map((d,i)=>({...d,firstUploadedAt:'2026-12-01T00:00:00Z',versionUploadedAt:'2026-12-01T00:00:00Z',pageCount:10+i,byteSize:String(100*(i+1)),versionNumber:1}));
+    const result=queryLibrary({operation:'max',metric:'size',filter:'all',order:'desc',limit:0},rows);
+    assert.equal(result.contextRole,'discovery');assert.deepEqual(result.subjectSources?.map(s=>s.documentId),['roof']);
+    assert.deepEqual([...new Set(result.metadataSources?.map(s=>s.documentId))],docs.map(d=>d.id));
+    const turn:HistoryTurn={question:'Which upload is the largest?',answer:result.claims.map(c=>c.text).join(' '),status:result.status,contextRole:result.contextRole,sources:result.subjectSources!};
+    assert.deepEqual(contentScope('Summarize the one you selected',docs,[turn],null,'previous'),{scope:['roof'],clarify:false});
+    const input=intentInput('Summarize it',docs,[{question:turn.question,answer:result}]);
+    assert.deepEqual(input.turns[0]!.sources,['Roof.pdf']);
+});
