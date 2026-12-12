@@ -1,4 +1,5 @@
 import { ApiError, isReady } from './api.ts';
+import { documentHealth } from './document-health.ts';
 import type { Chat, DocumentItem, Message } from './api.ts';
 
 export type ChatAttempt = { question: string; requestId: string; conversationId?: string };
@@ -87,7 +88,7 @@ export function blockingQueryError(error: unknown, data: unknown, busy: boolean)
 }
 
 export function scopeCoverage(documents: DocumentItem[]) {
-    const partial = documents.filter(d => d.status === 'partial');
+    const partial = documents.filter(d => isReady(d)&&documentHealth(d).tone==='warn');
     const unavailable = documents.filter(d => !isReady(d));
     return { searchable: documents.filter(isReady).length, partial, unavailable };
 }

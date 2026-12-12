@@ -31,6 +31,6 @@ const events:Record<string,RequestStage>={
     'ask.received':'checking','ai.intent_plan.start':'planning','ai.intent_review.start':'planning',
     'search.embedding.start':'searching','search.query':'searching','search.semantic.start':'searching',
     'ai.draft.start':'drafting','ai.draft_flat_repair.start':'drafting','ai.draft_structured_repair.start':'drafting','discovery.propose.start':'drafting',
-    'answer.verify.start':'verifying','discovery.verify.start':'verifying','metadata.read.start':'checking',
+    'answer.verify.start':'verifying','discovery.verify.start':'verifying','metadata.read.start':'checking','metadata.read.done':'saving',
 };
 export function progressFromTrace(event:string){if(Object.hasOwn(events,event))reportProgress(events[event]!);}

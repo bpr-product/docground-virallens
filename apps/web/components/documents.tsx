@@ -66,8 +66,8 @@ export function Documents({ loading, docs, session, refresh, onChat, onPreview, 
         setConfirm(null);
     } }
     const processing=docs.filter(d=>!isReady(d)&&!['failed','deleting'].includes(d.status));
-    const counts={all:docs.length,ready:docs.filter(d=>d.status==='ready').length,processing:processing.length,attention:docs.filter(d=>['partial','failed','deleting'].includes(d.status)).length};
-    const filtered=docs.filter(d=>d.name.toLowerCase().includes(search.toLowerCase())&&(filter==='all'||(filter==='ready'&&d.status==='ready')||(filter==='processing'&&processing.includes(d))||(filter==='attention'&&['partial','failed','deleting'].includes(d.status)))).sort((a,b)=>sort==='name'?a.name.localeCompare(b.name):sort==='size'?Number(b.byteSize??-1)-Number(a.byteSize??-1):sort==='pages'?(b.pageCount??-1)-(a.pageCount??-1):0);
+    const counts={all:docs.length,ready:docs.filter(d=>documentHealth(d).tone==='good').length,processing:processing.length,attention:docs.filter(d=>['warn','bad'].includes(documentHealth(d).tone)||d.status==='deleting').length};
+    const filtered=docs.filter(d=>d.name.toLowerCase().includes(search.toLowerCase())&&(filter==='all'||(filter==='ready'&&documentHealth(d).tone==='good')||(filter==='processing'&&processing.includes(d))||(filter==='attention'&&(['warn','bad'].includes(documentHealth(d).tone)||d.status==='deleting')))).sort((a,b)=>sort==='name'?a.name.localeCompare(b.name):sort==='size'?Number(b.byteSize??-1)-Number(a.byteSize??-1):sort==='pages'?(b.pageCount??-1)-(a.pageCount??-1):0);
     const dismissModal = !!confirm && !busy;
     useEffect(() => {
         if (!dismissModal) return;
@@ -77,7 +77,7 @@ export function Documents({ loading, docs, session, refresh, onChat, onPreview, 
     }, [dismissModal]);
     const megabytes = Math.round(session.limits.uploadBytes / 1024 / 1024);
     return <section className="library">
-        <header className="section-heading"><div><h1>Library</h1><p>{docs.length === 0 ? 'The PDFs your answers are drawn from.' : `${counts.ready + docs.filter(d => d.status === 'partial').length} of ${docs.length} ${docs.length === 1 ? 'document' : 'documents'} searchable`}</p></div><button className="primary" disabled={busy} onClick={() => input.current?.click()}><Plus size={16}/> Upload PDF</button></header>
+        <header className="section-heading"><div><h1>Library</h1><p>{docs.length === 0 ? 'The PDFs your answers are drawn from.' : `${docs.filter(isReady).length} of ${docs.length} ${docs.length === 1 ? 'document' : 'documents'} searchable`}</p></div><button className="primary" disabled={busy} onClick={() => input.current?.click()}><Plus size={16}/> Upload PDF</button></header>
         <input ref={input} className="sr-only" type="file" accept="application/pdf,.pdf" multiple onChange={e => void upload(Array.from(e.target.files ?? []))}/>
         <input ref={replacement} className="sr-only" type="file" accept="application/pdf,.pdf" onChange={e => void upload(Array.from(e.target.files ?? []), replace.current ?? undefined)}/>
         <div className={`dropzone ${drag ? 'dragging' : ''}`} onDragOver={e => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={e => { e.preventDefault(); setDrag(false); void upload(Array.from(e.dataTransfer.files)); }}>
@@ -105,7 +105,7 @@ export function Documents({ loading, docs, session, refresh, onChat, onPreview, 
                         {canPreview&&<button className="menu-item" role="menuitem" onClick={()=>{setMenu(null);onPreview(d);}}><FileText size={15}/> Preview PDF</button>}
                         {d.canRetryIndex&&!h.indexActive&&<button className="menu-item" role="menuitem" disabled={busy} onClick={()=>void action(d,'retry-index')}><RotateCcw size={15}/> Retry AI indexing</button>}
                         {isReady(d) && <><button className="menu-item" role="menuitem" disabled={busy || !!d.pendingVersionId} onClick={() => { setMenu(null); replace.current = d; replacement.current?.click(); }}><RefreshCw size={15}/> Replace version</button></>}
-                        {(d.status === 'failed' || d.status === 'deleting') && <button className="menu-item" role="menuitem" disabled={busy} onClick={() => void action(d, 'retry')}><RotateCcw size={15}/> Retry processing</button>}
+                        {(h.issues.some(i=>i.action==='retry') || d.status==='deleting') && <button className="menu-item" role="menuitem" disabled={busy} onClick={() => void action(d, 'retry')}><RotateCcw size={15}/> Retry processing</button>}
                         {d.status === 'failed' && d.activeVersionId && <button className="menu-item" role="menuitem" onClick={() => { setMenu(null); setConfirm({ doc: d, action: 'restore' }); }}><Clock3 size={15}/> Restore previous version</button>}
                         {d.status !== 'deleting' && <button className="menu-item danger-text" role="menuitem" onClick={() => { setMenu(null); setConfirm({ doc: d, action: 'delete' }); }}><Trash2 size={15}/> Delete document</button>}
                     </DocMenu></div>

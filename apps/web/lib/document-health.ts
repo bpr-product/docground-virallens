@@ -28,6 +28,8 @@ export function documentHealth(d:DocumentItem):{label:string;tone:'good'|'warn'|
     }
     if(missingIndex||semantic){
         issues.push({title:indexActive?(d.jobStatus==='queued'?'AI indexing queued':'Completing AI index'):'AI index incomplete',detail:indexActive?(d.retryAt?'Text remains searchable. Indexing will retry automatically.':'Text remains searchable while missing index entries are processed.'):'Extracted text is searchable, but semantic matching may miss relevant passages. '+(repair?'Retry AI indexing without uploading again.':'Use a current text-based PDF if the index cannot be repaired.'),...(repair&&!active?{action:'retry-index' as const}:{}),});
+        if(countsKnown)issues.push({title:'Index coverage',detail:d.indexedChunks+' of '+d.chunkCount+' extracted text sections indexed.',advisory:true});
+        if(d.retryAt&&indexActive&&Number.isFinite(Date.parse(d.retryAt)))issues.push({title:'Next retry',detail:'Eligible after '+new Date(d.retryAt).toLocaleString()+'. Actual start depends on available AI capacity.',advisory:true});
         if(d.errorCode&&!indexActive)issues.push({title:'Last indexing attempt',detail:processingError(d.errorCode)});
     }
     for(const warning of d.warnings??[]){
@@ -39,5 +41,5 @@ export function documentHealth(d:DocumentItem):{label:string;tone:'good'|'warn'|
     if(readable!==null&&readable<d.pageCount!&&!issues.some(i=>i.title==='Unreadable pages'))issues.push({title:'Not all pages contain searchable text',detail:coverage+'. Blank or image-only pages may be omitted. Check the original PDF.',action:'replace'});
     if(d.status==='partial'&&!issues.length)issues.push({title:'Limited search coverage',detail:'The exact cause was not recorded. Check the original and replace with a clearer PDF if needed.',action:'replace'});
     const limited=issues.some(i=>!i.advisory);
-    return {label:indexActive?'Indexing · searchable':limited?(missingIndex||semantic?'Text search only':'Limited search'):issues.length?'Ready · OCR':'Ready',tone:limited?'warn':'good',issues,indexActive,coverage};
+    return {label:indexActive?'Indexing · searchable':limited?(missingIndex||semantic?'AI index incomplete':'Limited search'):issues.length?'Ready · OCR':'Ready',tone:limited?'warn':'good',issues,indexActive,coverage};
 }
