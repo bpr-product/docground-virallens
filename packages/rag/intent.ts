@@ -1,9 +1,11 @@
 import type { Answer } from '../core/contracts.ts';
 import { AppError } from '../core/errors.ts';
-import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type Route } from './routing.ts';
+import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type HistoryTurn, type Route } from './routing.ts';
 import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,type LibraryQuery } from './library-query.ts';
 
-export const intents = ['content','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','provenance','social','recall','capability','clarify','outside_scope'] as const;
+export const intents = ['content','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','provenance','social','recall','capability','original_file_metadata','clarify','outside_scope'] as const;
+export const intentDomains=['catalog','document','attribution','conversation','application','clarification'] as const;
+export type IntentDomain=typeof intentDomains[number];
 export const references = ['independent','previous','previous_set'] as const;
 export const answerModes = ['direct','overview','comparison','analysis','calculation','rephrase'] as const;
 export type AnswerMode = typeof answerModes[number];
@@ -17,16 +19,18 @@ export type ConversationReply = {question: string; answer: Answer};
 
 /** The planner has no PDF contents, provider secrets, DB IDs, or tool execution
  * privileges. History and names are untrusted data and current-scope only. */
-export function intentInput(question: string, documents: DocumentContext[], history: ConversationReply[]) {
+export function intentInput(question: string, documents: DocumentContext[], history: ConversationReply[], accepted:DocumentContext[]=documents) {
     return {
         question,
-        documentCount: documents.length,
+        documentCount: accepted.length,
         searchableCount: documents.filter(d => ['ready','partial'].includes(d.status)).length,
-        documents: documents.slice(0,30).map(d => ({name:d.name.slice(0,180),status:d.status})),
+        documents: accepted.slice(0,30).map(d => ({name:d.name.slice(0,180),status:d.status})),
         turns: history.slice(-8).map((t,i)=>({
             turn:i+1, question:t.question.slice(0,700), status:t.answer.status,
             contextRole:t.answer.contextRole??'subject',
-            sources:[...new Set((t.answer.subjectSources??[...t.answer.citations,...(t.answer.metadataSources??[])]).filter(c=>documents.some(d=>d.id===c.documentId&&d.versionId===c.versionId)).map(c=>c.documentName))].slice(0,8),
+            resultDomain:t.answer.status==='metadata'?'catalog':t.answer.contextRole==='provenance'?'attribution':t.answer.status==='guidance'?'conversation':'document',
+            recordFields:[...new Set((t.answer.metadataSources??[]).map(s=>s.field))].slice(0,8),
+            sources:[...new Set((t.answer.subjectSources??[...t.answer.citations,...(t.answer.metadataSources??[])]).filter(c=>[...documents,...accepted].some(d=>d.id===c.documentId&&d.versionId===c.versionId)).map(c=>c.documentName))].slice(0,8),
         })),
     };
 }
@@ -45,6 +49,7 @@ export function validateIntent(plan: IntentPlan,input?:IntentInput): IntentPlan 
         || (plan.intent==='library_query'&&plan.libraryOperation==='sum'&&!['pages','size'].includes(plan.libraryMetric))
         || (plan.intent==='recall'&&(!plan.turn||!plan.quote.trim())))
         throw new AppError(503,'AI_INVALID_RESPONSE','The conversation planner returned an invalid operation. Please retry.',true);
+    if(input&&plan.turn>input.turns.length)throw new AppError(503,'AI_INVALID_RESPONSE','The selected conversation turn is not present in the current history.',true);
     if(plan.intent==='library_query'){
         // A document set is selected from actual catalog records unless the
         // user explicitly supplies a condition about PDF subject matter.
@@ -62,6 +67,30 @@ export function validateIntent(plan: IntentPlan,input?:IntentInput): IntentPlan 
         }
     }
     return plan;
+}
+
+/** The requested operation owns its data domain; a prior answer's operation
+ * is not inherited just because its source is the new subject. */
+export function intentDomain(plan:IntentPlan):IntentDomain {
+    switch(plan.intent){
+        case 'library_query':return plan.quote.trim()?'document':'catalog';
+        case 'inventory':case 'updates':case 'uploaded':case 'version_uploaded':case 'status':case 'pages':case 'size':return 'catalog';
+        case 'content':return 'document';
+        case 'provenance':return 'attribution';
+        case 'social':case 'recall':return 'conversation';
+        case 'clarify':return 'clarification';
+        default:return 'application';
+    }
+}
+
+/** Turn aliases correspond exactly to the planner's current-history array.
+ * An explicit reference never falls back to an unrelated latest result. A
+ * source-navigation answer can name the subject, but its text is not a new
+ * factual answer to reuse. */
+export function referenceHistory(plan:IntentPlan|undefined,history:HistoryTurn[]):{turns:HistoryTurn[];explicit:boolean}{
+    if(!plan||plan.reference==='independent'||!plan.turn||['recall','provenance'].includes(plan.intent))return {turns:history,explicit:false};
+    const picked=history.slice(-8)[plan.turn-1];
+    return {turns:picked?[{...picked,contextRole:picked.contextRole==='provenance'?'discovery':picked.contextRole}]:[],explicit:true};
 }
 
 export function routeFromIntent(plan: IntentPlan): Route {
@@ -92,6 +121,7 @@ export function conversationReply(plan:IntentPlan,history:ConversationReply[]):A
     switch(plan.intent){
         case 'social': return guidance(plan.reply.trim());
         case 'capability': return guidanceFor('what can you do');
+        case 'original_file_metadata': return guidance('The original PDF metadata (such as its embedded file creation or modification timestamp) is not indexed in this application. I can look for a date stated in the PDF or give you the date it was uploaded.');
         case 'outside_scope': return guidance('I can help with your uploaded PDFs and our current conversation. I do not provide outside facts as verified document answers.');
         case 'clarify': return {status:'clarification_required',claims:[],citations:[],explanation:plan.reply.trim()};
         case 'recall': {

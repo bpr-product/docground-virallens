@@ -1,8 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
+import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,resolveDocument,metadataAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
 import {answerFromEvidence,reviewedSubset} from '../packages/rag/answering.ts';
-import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,type IntentPlan} from '../packages/rag/intent.ts';
+import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,type IntentPlan} from '../packages/rag/intent.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
@@ -283,4 +283,45 @@ test('document selection is one operation with an optional explicit content pred
     assert.equal(result.status,'metadata');assert.equal(result.citations.length,0);assert.equal(result.subjectSources?.length,4);
     assert.ok(result.claims.some(c=>c.text.includes('Failed.pdf')));
     assert.match(queryLibrary(route.query,[]).claims[0]!.text,/^0 uploaded documents/);
+});
+
+test('requested data domain and referenced subject are independent typed decisions',()=>{
+    const content:Answer={status:'answered',claims:[{text:previous.answer,citationIds:[citation.id]}],citations:[citation],explanation:''};
+    const attributed=provenanceAnswer(content,docs);attributed.contextRole='provenance';
+    const history:HistoryTurn[]=[
+        previous,
+        {question:'Hello',answer:'',status:'guidance',sources:[]},
+        {question:'Where is your figure from?',answer:attributed.claims[0]!.text,status:'answered',contextRole:'provenance',sources:previous.sources,citations:attributed.citations},
+        {question:'Summarize Roof.pdf',answer:'Roof geometry',status:'answered',contextRole:'subject',sources:[{documentId:'roof',versionId:'v2',documentName:'Roof.pdf'}]}
+    ];
+    const upload=semanticPlan({intent:'uploaded',reference:'previous',turn:3});
+    const origin=semanticPlan({intent:'content',reference:'previous',turn:3,query:'report creation date'});
+    assert.equal(intentDomain(upload),'catalog');assert.equal(intentDomain(origin),'document');
+    assert.equal(intentDomain(semanticPlan({intent:'provenance'})),'attribution');
+    assert.equal(intentDomain(semanticPlan({intent:'library_query',quote:'geometry'})),'document');
+    assert.equal(intentDomain(semanticPlan({intent:'library_query'})),'catalog');
+    const chosen=referenceHistory(upload,history);assert.equal(chosen.explicit,true);assert.equal(chosen.turns.length,1);
+    assert.equal(resolveDocument('When was it added?',docs,chosen.turns,null,'previous',{strict:true,allowUnavailable:true})?.id,'catalog');
+    assert.deepEqual(contentScope('When was it originally written?',docs,chosen.turns,null,'previous',{strict:true}),{scope:['catalog'],clarify:false});
+    assert.equal(contextualTurn('When was it originally written?',docs,chosen.turns,['catalog'],'previous'),undefined);
+    assert.equal(resolveDocument('When was it added?',docs,referenceHistory({...upload,turn:2},history).turns,null,'previous',{strict:true}),undefined);
+    assert.equal(resolveDocument('When was it added?',[docs[2]!],chosen.turns,['roof'],'previous',{strict:true}),undefined);
+    assert.equal(contentScope('When was it written?',[docs[2]!],chosen.turns,['roof'],'previous',{strict:true}).clarify,true);
+    assert.equal(resolveDocument('When was it added?',docs,history.slice(0,3),null,'previous')?.id,'catalog');
+    const input=intentInput('When was it created?',docs,[{question:previous.question,answer:content},{question:'Where from?',answer:attributed}]);
+    assert.equal(input.turns[1]!.resultDomain,'attribution');
+    assert.throws(()=>validateIntent({...upload,turn:8},input),/not present/);
+    assert.equal(conversationReply(semanticPlan({intent:'original_file_metadata'}),[]).status,'guidance');
+});
+test('catalog reference resolution uses accepted records even when a file is not searchable',()=>{
+    const failed:LibraryRow={id:'failed',name:'Failed.pdf',versionId:'v-failed',status:'failed',firstUploadedAt:'2026-12-12T08:00:00Z',versionUploadedAt:'2026-12-12T08:00:00Z',pageCount:null,byteSize:'100',versionNumber:1};
+    const accepted=[...docs,failed];
+    const prior:HistoryTurn={question:'Which upload failed?',answer:'Failed.pdf',status:'metadata',contextRole:'discovery',sources:[{documentId:failed.id,versionId:failed.versionId!,documentName:failed.name}]};
+    assert.equal(resolveDocument('When did I add that?',accepted,[prior],null,'previous',{allowUnavailable:true,strict:true})?.id,'failed');
+    assert.deepEqual(contentScope('List their sizes',accepted,[prior],null,'previous_set',{allowUnavailable:true,strict:true}),{scope:['failed'],clarify:false});
+    assert.equal(contentScope('Explain that report',accepted,[prior],null,'previous',{strict:true}).clarify,true);
+    const subset:HistoryTurn={...prior,sources:[previous.sources[0]!,{documentId:docs[2]!.id,versionId:docs[2]!.versionId!,documentName:docs[2]!.name}]};
+    assert.deepEqual(contentScope('Summarize both documents',docs,[subset],null,'previous_set'),{scope:['catalog','roof'],clarify:false});
+    const upload=metadataAnswer('uploaded',[failed],failed.id);
+    assert.equal(upload.status,'metadata');assert.equal(upload.citations.length,0);assert.equal(upload.metadataSources?.[0]?.field,'First upload accepted (UTC)');
 });

@@ -57,7 +57,7 @@ export async function retrieveDiscovery(tx: Tx, workspaceId: string, scope: stri
         row_number() OVER(PARTITION BY "documentId" ORDER BY "pageNumber",(length(content)>=80) DESC,"lexicalRank" DESC,ordinal,id) AS opening_pos FROM scored
     ), chosen AS (SELECT "documentId",min(distance) AS best_distance,max("lexicalRank") AS best_keyword FROM ranked GROUP BY "documentId" ORDER BY best_distance NULLS LAST,best_keyword DESC,"documentId" LIMIT $7)
     SELECT r.* FROM ranked r JOIN chosen d USING ("documentId") WHERE semantic_pos<=4 OR (lexical_pos<=3 AND "lexicalRank">0) OR opening_pos<=3
-    ORDER BY d.best_distance,d."documentId",CASE WHEN opening_pos=1 THEN 0 WHEN lexical_pos=1 AND "lexicalRank">0 THEN 1 WHEN semantic_pos=1 THEN 2 WHEN opening_pos<=3 THEN 3 WHEN lexical_pos<=3 AND "lexicalRank">0 THEN 4 ELSE 5 END,r.semantic_pos,r.id`, args));
+    ORDER BY d.best_distance,d."documentId",CASE WHEN lexical_pos=1 AND "lexicalRank">0 THEN 0 WHEN semantic_pos=1 THEN 1 WHEN lexical_pos<=3 AND "lexicalRank">0 THEN 2 WHEN semantic_pos<=4 THEN 3 WHEN opening_pos=1 THEN 4 ELSE 5 END,r.semantic_pos,r.id`, args));
     const evidence = selectDiscoveryEvidence(result.rows,policy.evidenceChars);
     trace('discovery.evidence', { documents: new Set(evidence.map(e => e.documentId)).size, chunks: evidence.length, sources: evidence.map(e => ({ id: e.id, documentId: e.documentId, versionId: e.versionId, page: e.pageNumber, preview: traceContent(e.content) })) });
     return evidence;

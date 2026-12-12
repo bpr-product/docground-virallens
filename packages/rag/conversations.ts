@@ -11,7 +11,7 @@ import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn, Route } from './routing.ts';
-import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute } from './intent.ts';
+import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute, referenceHistory } from './intent.ts';
 import { queryLibrary } from './library-query.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
@@ -91,24 +91,26 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const docs = await scopeState(tx, c.documentIds);
         const recent = (await tx.query<{question:string;answer:Answer}>(`SELECT question,answer FROM docground.messages WHERE conversation_id=$1 ORDER BY created_at DESC,id DESC LIMIT 8`,[id])).rows.reverse();
         const replies=currentHistory(recent);
-        const history:HistoryTurn[]=replies.filter(r=>!isGreeting(r.question)).map(r=>({
+        const history:HistoryTurn[]=replies.map(r=>({
             question:r.question.slice(0,1000),status:r.answer.status,contextRole:r.answer.contextRole,
             citations:r.answer.citations.slice(0,12),answer:r.answer.claims.map(claim=>claim.text).join(' ').slice(0,1200),
             sources:(r.answer.subjectSources??[...r.answer.citations,...(r.answer.metadataSources??[])]).filter(s=>docs.some(d=>d.id===s.documentId)).map(({documentId,versionId,documentName})=>({documentId,versionId,documentName})).filter((s,i,all)=>all.findIndex(x=>x.documentId===s.documentId&&x.versionId===s.versionId)===i).slice(0,20),
         }));
-        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,replies,history};
+        const accepted=route.kind==='content'&&!unitPriceIntent(question)?await libraryRecords(tx,ws,c.documentIds):[];
+        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,accepted,replies,history};
     });
     if(snapshot.kind==='existing')return snapshot.existing;
     const documentContext=snapshot.docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id}));
     // Keep exact, recognized application operations and unambiguous SKU-rate
     // requests cheap. All other natural-language content requests are planned
     // BEFORE retrieval, even with an empty library; this is not a RAG fallback.
-    const plan=route.kind==='content'&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies)):undefined;
+    const plan=route.kind==='content'&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
     if(plan)route=routeFromIntent(plan);
     const reference=plannedReference(plan);
-    const resolution=(route.kind==='content'||route.kind==='library_query')?contentScope(question,documentContext,snapshot.history,snapshot.scope,reference):{scope:snapshot.scope,clarify:false};
+    const chosenHistory=referenceHistory(plan,snapshot.history);
+    const resolution=(route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false};
     const effectiveScope=resolution.scope;
-    const turn=route.kind==='content'&&!resolution.clarify?contextualTurn(question,documentContext,snapshot.history,effectiveScope,reference):undefined;
+    const turn=route.kind==='content'&&!resolution.clarify?contextualTurn(question,documentContext,chosenHistory.turns,effectiveScope,reference):undefined;
     const selected=snapshot.docs.filter(d=>effectiveScope===null||effectiveScope.includes(d.id));
     if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding))
         throw new AppError(409,'REINDEX_REQUIRED','A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
@@ -120,7 +122,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         partialCount:selected.filter(d=>d.status==='partial').length,
         partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id),
         unavailableCount:selected.filter(d=>!['ready','partial'].includes(d.status)).length};
-    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan});
+    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,reference:plan?.reference,referenceTurn:plan?.turn});
     trace('ask.scope',{conversationId:id,revision:start.revision,selectedDocumentIds:start.scope,effectiveDocumentIds:start.effectiveScope,clarificationRequired:start.clarify,ready:start.ready,partialCount:start.partialCount,unavailableCount:start.unavailableCount,historyCount:start.history.length});
     let answer: Answer = abstain();
     let dependencies: string[] = [];
@@ -224,9 +226,19 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             return existing;
         if (route.kind === 'metadata' || route.kind==='library_query') {
             const field=route.kind==='metadata'?route.field:'library_query';
-            const rows=await traced('metadata.read',{field},()=>libraryRecords(tx,ws,route.kind==='library_query'?start.effectiveScope:start.scope));
-            const target=route.kind==='metadata'&&!['count','list','inventory','updates'].includes(route.field)?resolveDocument(question,rows,start.history,start.scope,reference):undefined;
-            answer=route.kind==='metadata'?metadataAnswer(route.field,rows,target?.id):start.clarify?clarifyDocument():queryLibrary(route.query,rows);
+            // Accepted-version records include non-searchable files. Resolve
+            // catalog references against those records, not the active RAG index.
+            const rows=await traced('metadata.read',{field},()=>libraryRecords(tx,ws,start.scope));
+            const referenceOptions={allowUnavailable:true,strict:chosenHistory.explicit};
+            const target=route.kind==='metadata'&&!['count','list','inventory','updates'].includes(route.field)?resolveDocument(question,rows,chosenHistory.turns,start.scope,reference,referenceOptions):undefined;
+            if(route.kind==='metadata'){
+                answer=metadataAnswer(route.field,rows,target?.id);
+                if(['list','inventory'].includes(route.field)&&rows.length)answer={...answer,contextRole:'discovery',subjectSources:rows.map(r=>({documentId:r.id,versionId:r.versionId!,documentName:r.name}))};
+            }else{
+                const selection=contentScope(question,rows,chosenHistory.turns,start.scope,reference,referenceOptions);
+                const selectedRows=rows.filter(r=>selection.scope===null||selection.scope.includes(r.id));
+                answer=selection.clarify?clarifyDocument():queryLibrary(route.query,selectedRows);
+            }
             // Metadata is a point-in-time record. Unlike PDF citations, it can describe a failed upload.
             // Every returned record is tied to a current, accepted version, so existing deletion and
             // replacement invalidation also removes metadata answers which name that document.
@@ -237,7 +249,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             if (rowCount !== dependencies.length) throw conflict('Source information is no longer current. Please ask again.');
         }
         if(route.kind==='provenance')answer={...answer,contextRole:'provenance'};
-        else if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))answer={...answer,contextRole:'auxiliary'};
+        else if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))answer={...answer,contextRole:answer.contextRole??'auxiliary'};
         else if(route.kind==='discovery')answer={...answer,contextRole:'discovery'};
         else if(route.kind==='content'||route.kind==='metadata')answer={...answer,contextRole:'subject'};
         const { rows: [m] } = await tx.query<Message>(`INSERT INTO docground.messages(workspace_id,conversation_id,request_id,question,answer,knowledge_revision) VALUES($1,$2,$3,$4,$5,$6) RETURNING ${messageFields}`, [ws, id, requestId, question, JSON.stringify(answer), revision]);
