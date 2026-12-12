@@ -18,7 +18,10 @@ import { discover } from './discovery.ts';
 import { InFlightAnswers } from './in-flight.ts';
 import { currentHistory } from './history.ts';
 import { withChatAdmission } from '../providers/ai-gateway.ts';
-import { checkDeadline } from '../core/ai-budget.ts';
+import { checkDeadline,aiPolicy } from '../core/ai-budget.ts';
+import { groqBackupEnabled } from '../core/config.ts';
+import { embeddingUnavailable } from '../providers/availability.ts';
+import { activeGenerationIdentity } from '../providers/ai.ts';
 import { answerKeys, boundEvidence, queryEmbeddingKey, unitPriceIntent, type CacheKeys } from './cache-keys.ts';
 import { readCachedAnswer, readQueryEmbedding, writeCachedAnswer, writeQueryEmbedding } from '../database/rag-cache.ts';
 import { isApplicationOverride, guardedGuidance } from './input-guards.ts';
@@ -150,7 +153,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const prompt=plannedPrompt(context.prompt,plan);
         const plannedMode=plannedCoverage(plan,start.ready);
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
-        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,activeModels,!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
+        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,{...activeModels,generation:activeGenerationIdentity},!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
         const vectorKey=queryEmbeddingKey(query,start.revision,start.effectiveScope,activeModels.embedding);
         const cached=await forUser(userId,async(tx,ws)=>{
             if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
@@ -176,15 +179,20 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         }else{
             trace('rag.cache_miss',{eligible:!!keys,embeddingHit:!!cached.vector});
             checkDeadline();
-            const embedding=cached.vector??(await traced('search.embedding',{model:activeModels.embedding,dimensions:activeModels.dimensions},()=>embedTexts([query])))[0];
-            if(!embedding)throw new AppError(503,'EMBEDDING_UNAVAILABLE','Search is temporarily unavailable.',true);
-            if(!cached.vector)embeddingWrite={key:vectorKey,vector:embedding};
+            let embedding:number[]|null=cached.vector;
+            if(!embedding){
+                try{embedding=(await traced('search.embedding',{model:activeModels.embedding,dimensions:activeModels.dimensions},()=>embedTexts([query])))[0]??null;if(!embedding)throw new AppError(503,'AI_INVALID_RESPONSE','The embedding provider returned no vector.');}
+                catch(error){if(!groqBackupEnabled||!embeddingUnavailable(error))throw error;trace('search.text_only',{reason:error instanceof AppError?error.code:'UNKNOWN'});}
+                if(embedding)embeddingWrite={key:vectorKey,vector:embedding};
+            }
+            // Do not reuse a degraded answer after vector retrieval recovers.
+            if(!embedding)keys=null;
             const retrieved=await forUser(userId,async(tx,ws)=>{
                 if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
                 await conversation(tx,id);
                 return route.kind==='discovery'?retrieveDiscovery(tx,ws,start.effectiveScope,query,embedding):retrieve(tx,ws,start.effectiveScope,query,embedding,question,start.ready,context.pinnedChunkIds,plannedMode);
             });
-            const evidence=boundEvidence(retrieved);
+            const evidence=boundEvidence(retrieved,groqBackupEnabled?aiPolicy.groqEvidenceTokens:aiPolicy.evidenceTokens);
             dependencies=[...new Set(retrieved.map(e=>e.versionId))];
             trace('rag.evidence_budget',{retrieved:retrieved.length,retained:evidence.length});
             checkDeadline();
@@ -202,6 +210,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
                 }
                 trace('rag_answer',{retrievedChunks:evidence.length,retrievedVersions:dependencies.length,partialCoverage:start.partialCount+start.unavailableCount>0,stage:result.stage,attempts:result.attempts,draftClaims:result.draftClaims,verifiedClaims:answer.claims.length});
             }
+            if(!embedding)answer={...answer,explanation:[answer.explanation,'Semantic vector search is temporarily unavailable. This answer uses extracted text and exact-term search; relevant passages may be missed.'].filter(Boolean).join(' ')};
         }
         if (!cacheHit && answer.claims.length) {
             const broad=route.kind==='discovery'||!!coverageMode(question,start.ready)||!!plannedMode||/\b(?:all|every|any|complete|across)\b/i.test(question);
@@ -209,7 +218,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             const partial=broad?start.partialCount:citedPartial;
             const unavailable=broad?start.unavailableCount:0;
             if(partial||unavailable){
-                const coverage=[partial?`${partial} ${partial===1?'source has':'sources have'} incomplete extraction`:'',unavailable?`${unavailable} ${unavailable===1?'document is':'documents are'} not searchable`:''].filter(Boolean).join('; ');
+                const coverage=[partial?`${partial} ${partial===1?'source has':'sources have'} incomplete extraction or semantic indexing`:'',unavailable?`${unavailable} ${unavailable===1?'document is':'documents are'} not searchable`:''].filter(Boolean).join('; ');
                 answer={...answer,explanation:[answer.explanation,`Coverage: ${coverage}. Check the original sources.`].filter(Boolean).join(' ')};
             }
         }

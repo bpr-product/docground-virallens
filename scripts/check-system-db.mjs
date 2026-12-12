@@ -32,7 +32,7 @@ try{
     if(!port)throw new Error('The isolated loopback database port could not be confirmed.');
     const env={...process.env};
     // Discard application credentials and deployment overrides before testing.
-    for(const key of Object.keys(env))if(/^(?:DATABASE_URL|MIGRATION_DATABASE_URL|BETTER_AUTH_SECRET|APP_URL|AI_PROVIDER|OPENAI_API_KEY|CLOUDFLARE_|SUPABASE_|AZURE_DOCUMENT_INTELLIGENCE_|STORAGE_PROVIDER|BLOB_CONNECTION_STRING|DOCGROUND_|NODE_OPTIONS|PG)/i.test(key))delete env[key];
+    for(const key of Object.keys(env))if(/^(?:DATABASE_URL|MIGRATION_DATABASE_URL|BETTER_AUTH_SECRET|APP_URL|AI_PROVIDER|OPENAI_API_KEY|CLOUDFLARE_|GROQ_SUPABASE_|AZURE_DOCUMENT_INTELLIGENCE_|STORAGE_PROVIDER|BLOB_CONNECTION_STRING|DOCGROUND_|NODE_OPTIONS|PG)/i.test(key))delete env[key];
     Object.assign(env,{DATABASE_URL:`postgresql://postgres:${password}@127.0.0.1:${port}/docground_system_test`,BETTER_AUTH_SECRET:randomBytes(32).toString('hex'),APP_URL:'http://localhost:3000',NODE_ENV:'test',AI_PROVIDER:'cloudflare',DOCGROUND_SYSTEM_TEST:'1',DOCGROUND_FREE_HOSTING:'1'});
     npm('migrate',env);npm('test:system',env);
     console.log('Disposable database migration and integration checks passed.');

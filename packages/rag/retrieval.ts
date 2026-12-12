@@ -10,25 +10,27 @@ type Hit = Omit<Evidence, 'id'> & {
     distance?: number;
     lexicalRank?: number;
 };
-const source = `SELECT c.id,c.id AS "chunkId",d.id AS "documentId",v.id AS "versionId",d.name AS "documentName",c.page_number AS "pageNumber",c.content,c.kind,c.ordinal,c.source->>'method' AS "extractionMethod" FROM docground.chunks c JOIN docground.versions v ON v.workspace_id=c.workspace_id AND v.id=c.version_id JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id AND d.active_version_id=v.id WHERE c.workspace_id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND v.embedding_model=$3 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$4 AND ($2::uuid[] IS NULL OR d.id=ANY($2))`;
-export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = [], plannedMode:'document'|'page'|null=null): Promise<Evidence[]> {
+const source = `SELECT c.id,c.id AS "chunkId",d.id AS "documentId",v.id AS "versionId",d.name AS "documentName",c.page_number AS "pageNumber",c.content,c.kind,c.ordinal,c.source->>'method' AS "extractionMethod" FROM docground.chunks c JOIN docground.versions v ON v.workspace_id=c.workspace_id AND v.id=c.version_id JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id AND d.active_version_id=v.id WHERE c.workspace_id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND v.embedding_model=$3 AND (c.embedding IS NULL OR vector_dims(c.embedding)=$4) AND ($2::uuid[] IS NULL OR d.id=ANY($2))`;
+export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[]|null, originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = [], plannedMode:'document'|'page'|null=null): Promise<Evidence[]> {
     const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions];
     const mode=coverageMode(originalQuery,searchableCount)??plannedMode;
-    const semanticSource=source.replace(' FROM docground.chunks', ',CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance FROM docground.chunks');
+    const semanticSource=source.replace(' FROM docground.chunks', ',CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance FROM docground.chunks')+' AND c.embedding IS NOT NULL';
     // One bounded result set, not one provider request per document. The partition
     // keys below are fixed constants, never user-provided SQL.
     const partition=mode==='page'?'"documentId","pageNumber"':'"documentId"';
     const semanticSql=mode?`WITH scored AS (${semanticSource}), ranked AS (SELECT *,row_number() OVER(PARTITION BY ${partition} ORDER BY distance NULLS LAST,id) AS coverage_pos FROM scored) SELECT * FROM ranked ORDER BY coverage_pos,distance NULLS LAST,id LIMIT $6`:`${semanticSource} ORDER BY distance NULLS LAST,c.id LIMIT $6`;
-    const semantic = await traced('search.semantic', { model: activeModels.embedding, dimensions: vector.length, coverageMode:mode }, () => tx.query<Hit>(semanticSql, [...args, `[${vector.join(',')}]`, policy.candidatesPerSearch]));
+    const semantic = vector?await traced('search.semantic', { model: activeModels.embedding, dimensions: vector.length, coverageMode:mode }, () => tx.query<Hit>(semanticSql, [...args, `[${vector.join(',')}]`, policy.candidatesPerSearch])):{rows:[] as Hit[]};
     const lexical = lexicalQuery(originalQuery === query ? query : `${originalQuery} ${query}`);
     const nameVector = `to_tsvector('simple',regexp_replace(d.name,'[^[:alnum:]]+',' ','g'))`;
-    const keywords = lexical ? await traced('search.keyword', { query: traceContent(lexical) }, () => tx.query<Hit>(`${source} AND (c.search_vector @@ websearch_to_tsquery('simple',$5) OR ${nameVector} @@ websearch_to_tsquery('simple',$5)) ORDER BY (c.search_vector @@ websearch_to_tsquery('simple',$5)) DESC,ts_rank_cd(c.search_vector,websearch_to_tsquery('simple',$5)) DESC,ts_rank_cd(${nameVector},websearch_to_tsquery('simple',$5)) DESC,c.ordinal,c.id LIMIT $6`, [...args, lexical, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
+    const keywords = lexical ? await traced('search.keyword', { query: traceContent(lexical) }, () => tx.query<Hit>(`${source} AND (c.search_vector @@ websearch_to_tsquery('simple',$5) OR to_tsvector('english',c.content) @@ websearch_to_tsquery('english',$5) OR ${nameVector} @@ websearch_to_tsquery('simple',$5)) ORDER BY GREATEST(ts_rank_cd(c.search_vector,websearch_to_tsquery('simple',$5)),ts_rank_cd(to_tsvector('english',c.content),websearch_to_tsquery('english',$5))) DESC,ts_rank_cd(${nameVector},websearch_to_tsquery('simple',$5)) DESC,c.ordinal,c.id LIMIT $6`, [...args, lexical, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
     const patterns = identifierPatterns(`${originalQuery} ${query}`);
     const exact = patterns.length ? await traced('search.exact_identifier', { identifiers: patterns.length }, () => tx.query<Hit>(`${source} AND c.content ~* ANY($5::text[]) ORDER BY (c.kind='table') DESC,c.ordinal,c.id LIMIT $6`, [...args, patterns, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
     // Re-read prior cited chunks through the SAME workspace/current-version
     // predicate. Browser IDs and prior answer text are never source evidence.
     const pinned = pinnedChunkIds.length ? await tx.query<Hit>(`${source} AND c.id=ANY($5::uuid[]) ORDER BY array_position($5::uuid[],c.id) LIMIT 8`, [...args,pinnedChunkIds.slice(0,8)]) : {rows:[] as Hit[]};
-    const fused=reciprocalRank<Hit>([semantic.rows,keywords.rows]);
+    // Representative page/document coverage when vector search is unavailable.
+    const opening=!vector&&mode?await tx.query<Hit>(`WITH eligible AS (${source}), ranked AS (SELECT *,row_number() OVER(PARTITION BY ${partition} ORDER BY "pageNumber",(length(content)>=80) DESC,ordinal,id) AS pos FROM eligible) SELECT * FROM ranked ORDER BY pos,"pageNumber",ordinal,id LIMIT $5`,[...args,policy.candidatesPerSearch]):{rows:[] as Hit[]};
+    const fused=reciprocalRank<Hit>([semantic.rows,keywords.rows,opening.rows]);
     const direct=prioritizeExact<Hit>([...pinned.rows,...exact.rows],fused);
     const ranked = mode?prioritizeCoverage(direct,mode):direct;
     const summarize = (rows: Hit[]) => rows.map((r, index) => ({ rank: index + 1, distance: r.distance, chunkId: r.chunkId, page: r.pageNumber, ordinal: r.ordinal, kind: r.kind, documentId: r.documentId, chars: r.content.length, preview: traceContent(r.content) }));
@@ -45,14 +47,14 @@ export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | nu
 /** Bounded, per-document search prevents one verbose PDF from monopolizing discovery.
  * This is sampled semantic discovery, not a persisted document classifier or exhaustive count.
  */
-export async function retrieveDiscovery(tx: Tx, workspaceId: string, scope: string[] | null, topic: string, vector: number[]): Promise<Evidence[]> {
-    const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions, `[${vector.join(',')}]`, lexicalQuery(topic), 12];
+export async function retrieveDiscovery(tx: Tx, workspaceId: string, scope: string[] | null, topic: string, vector: number[]|null): Promise<Evidence[]> {
+    const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions, vector?`[${vector.join(',')}]`:null, lexicalQuery(topic), 12];
     // Discovery can stem plural words without changing exact-identifier retrieval.
     // This adds CPU cost on large libraries; a persisted document summary index is
     // the planned scaling path. The existing workspace and model guards still apply.
     const scored = source.replace(' FROM docground.chunks', `,CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance,GREATEST(ts_rank_cd(c.search_vector,websearch_to_tsquery('simple',$6)),ts_rank_cd(to_tsvector('english',c.content),websearch_to_tsquery('english',$6))) AS "lexicalRank" FROM docground.chunks`);
     const result = await traced('discovery.candidates', { candidateDocumentLimit: 12, topic: traceContent(topic) }, () => tx.query<Hit>(`WITH scored AS (${scored}), ranked AS (
-        SELECT *,row_number() OVER(PARTITION BY "documentId" ORDER BY distance NULLS LAST,id) AS semantic_pos,
+        SELECT *,row_number() OVER(PARTITION BY "documentId" ORDER BY distance NULLS LAST,"lexicalRank" DESC,"pageNumber",ordinal,id) AS semantic_pos,
         row_number() OVER(PARTITION BY "documentId" ORDER BY "lexicalRank" DESC,distance NULLS LAST,id) AS lexical_pos,
         row_number() OVER(PARTITION BY "documentId" ORDER BY "pageNumber",(length(content)>=80) DESC,"lexicalRank" DESC,ordinal,id) AS opening_pos FROM scored
     ), chosen AS (SELECT "documentId",min(distance) AS best_distance,max("lexicalRank") AS best_keyword FROM ranked GROUP BY "documentId" ORDER BY best_distance NULLS LAST,best_keyword DESC,"documentId" LIMIT $7)

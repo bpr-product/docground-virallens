@@ -23,7 +23,7 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
     try{
         await checkAiSchema();
         // This global cleanup is intentionally restricted to the disposable test DB.
-        await queueTransaction(async tx=>{await tx.query('DELETE FROM docground.ai_leases');await tx.query('DELETE FROM docground.ai_meter');await tx.query('DELETE FROM docground.ai_control');});
+        await queueTransaction(async tx=>{await tx.query('DELETE FROM docground.ai_rate_events');await tx.query('DELETE FROM docground.ai_leases');await tx.query('DELETE FROM docground.ai_meter');await tx.query('DELETE FROM docground.ai_control');});
         for(const user of users)ids.push(await forUser(user,async(_tx,ws)=>ws));
         const [a,b,c]=ids as [string,string,string];
         await t.test('one concurrent request per workspace; lease expiry recovers capacity',async()=>{
@@ -82,6 +82,18 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
             assert.equal(result,7);assert.equal(executed,1);
             assert.equal(Number((await meter('cloudflare'))?.calls),before+1);
         });
+        await t.test('backup has independent token ledger and shared rolling-window admission',async()=>{
+            const before=Number((await meter('cloudflare'))?.spent??0);
+            const near={kind:'generation' as const,input:Math.floor(aiPolicy.groqMinuteTokens*.7),output:0};
+            const reserved=await reserveCall('groq',a,'chat',near);
+            try{await assert.rejects(reserveCall('groq',b,'chat',near),expected('AI_PROVIDER_WINDOW'));}
+            finally{await settleCall(reserved,{input:20,output:10},null);}
+            assert.equal(Number((await meter('groq'))?.spent),30000);
+            assert.equal(Number((await meter('cloudflare'))?.spent??0),before);
+            const next=await reserveCall('groq',b,'chat',near);await settleCall(next,undefined,'AI_RATE_LIMITED',60000);
+            await assert.rejects(reserveCall('groq',a,'chat',estimate),expected('AI_CIRCUIT_OPEN'));
+            const healthy=await reserveCall('cloudflare',a,'chat',estimate);await settleCall(healthy,{input:10,output:1},null);
+        });
         const doc=randomUUID(),version=randomUUID(),chunk=randomUUID(),conversation=randomUUID(),message=randomUUID(),citation=randomUUID();
         const keys={exact:'a'.repeat(64),semantic:'b'.repeat(64)},vectorKey='c'.repeat(64);
         const answer:Answer={status:'answered',explanation:'',claims:[{text:'RF-240 costs 1,450 INR per sheet.',citationIds:[citation]}],citations:[{id:citation,chunkId:chunk,documentId:doc,versionId:version,documentName:'Synthetic.pdf',pageNumber:1,claimIndex:0,quote:'RF-240 costs 1,450 INR per sheet.'}]};
@@ -118,6 +130,18 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
             await forUser(users[0]!,async tx=>{await tx.query(`UPDATE docground.query_embedding_cache SET expires_at=now()-interval '1 second'`);});
             await purgeExpiredAiState();
             await forUser(users[0]!,async(tx,ws)=>{assert.equal((await tx.query('SELECT cache_key FROM docground.query_embedding_cache')).rowCount,0);assert.equal((await tx.query('SELECT cache_key FROM docground.answer_cache')).rowCount,1);await writeQueryEmbedding(tx,ws,conversation,revision,vectorKey,'synthetic',[0,1],2);});
+        });
+        await t.test('text-only retrieval uses current authorized chunks without manufacturing vectors',async()=>{
+            const {retrieve,retrieveDiscovery}=await import('../../packages/rag/retrieval.ts');
+            const {activeModels}=await import('../../packages/providers/ai.ts');
+            await forUser(users[0]!,async(tx,ws)=>{
+                await tx.query('UPDATE docground.versions SET embedding_model=$2 WHERE id=$1',[version,activeModels.embedding]);
+                const hits=await retrieve(tx,ws,[doc],'RF-240 price',null);
+                assert.ok(hits.some(h=>h.chunkId===chunk&&h.versionId===version));
+                const matches=await retrieveDiscovery(tx,ws,[doc],'material pricing',null);
+                assert.ok(matches.some(h=>h.chunkId===chunk));
+            });
+            await forUser(users[1]!,async(tx,ws)=>assert.deepEqual(await retrieve(tx,ws,null,'RF-240 price',null),[]));
         });
         await t.test('stale dependency, TTL and revision fences prevent reuse; source deletion cascades',async()=>{
             await forUser(users[0]!,async(tx,ws)=>{
