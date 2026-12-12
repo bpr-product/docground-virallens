@@ -145,13 +145,14 @@ function namedDocuments(question: string, docs: DocumentContext[]): {named: Docu
     if(!unknown && !named.length) {
         const request=documentRequest(question);
         const target=request?.target;
-        const legacy=remaining.match(/\b(?:the|my|this|that|about|in|from)\s+([\p{L}\p{N}][\p{L}\p{N}_-]{3,})\s+(?:document|report|file|pdf)\b/iu)?.[1];
-        const alias=target?.kind==='alias'?target.text:legacy;
+        const shortLabel=remaining.match(/\b(?:the|my|this|that|about|in|from)\s+([\p{L}\p{N}][\p{L}\p{N}_-]{3,})\s+(?:document|report|file|pdf)\b/iu)?.[1];
+        const legacy=shortLabel&&!/^(?:the|this|that|my|our|your|previous|same|these|those|other|another|all|both|any|each|every|selected|uploaded|current|latest|given|original|pdf|file|document|report)$/i.test(shortLabel)?shortLabel:undefined;
+        const alias=target?.kind==='alias'?target.text:target?.kind==='reference'?undefined:legacy;
         if(alias) {
             const matches=matchDocumentAlias(alias,docs);
             if(matches.length===1)named.push(matches[0]!);
             else if(matches.length>1)return {named:[],unknown:false,ambiguous:true};
-            else if((request&&target?.kind==='alias'&&(request.kind!=='summary'||target.explicitDocument))||legacy)unknown=true;
+            else if(request&&target?.kind==='alias'&&(request.kind!=='summary'||target.explicitDocument))unknown=true;
         }
     }
     return {named,unknown,ambiguous:new Set(named.map(d=>d.name.toLowerCase())).size!==named.length};
