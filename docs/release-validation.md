@@ -1,3 +1,23 @@
+# Engineered release validation — 2026-12-12
+
+Baseline: `e2ded4061614675bd970871ca12915b82412753a` (latest supplied UI source archive). Original source files retained; dependency lockfile and prior three migrations unchanged. One additive migration is required. No production data or hosting settings modified by the authoring environment.
+
+| Gate | Evidence |
+|---|---|
+| Deterministic regression | 144 passed, including original 130 and 14 new resource/cache/intelligence cases |
+| PDF/OCR parser | 16 passed, including free-hosting Linux resource controls |
+| TypeScript/TSX syntax | 75 files transpile-checked without syntax errors; full typecheck must run with installed dependencies |
+| Snapshot release scan | Passed on synthetic Git baseline + exact 42 changed paths; real operator history/credential scan still required |
+| Full TypeScript/build | Pending; npm registry inaccessible in authoring environment |
+| PostgreSQL migration/integration | Pending; no Docker/PostgreSQL in authoring environment; disposable runner and CI added |
+| Hosted acceptance and visual UI | Pending; must run after successful deployment |
+
+Use the one-command engineered installer for gated build, DB integration, publication and optional review migration. Then deploy the exact commit and run `node scripts/verify-system.mjs https://docground-review.onrender.com --run`. Retain actual terminal evidence, check live logs and record a short reviewer demo. Do not claim live capacity from deterministic tests or a synthetic two-account probe. Full design, limits and verification instructions: [system design](system-design.md).
+
+## Historical consolidated release notes
+
+The following material describes the prior release, not the new candidate's verification status.
+
 # Consolidated conversational grounding release
 
 Candidate based on reviewed Git commit `1f2ab4223dcfd4ba81da7f6a6166af9054ebe6ec`. The previous live service remains unchanged until this candidate is deployed. No new dependencies, infrastructure, database migration, credentials or re-indexing.

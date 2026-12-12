@@ -31,7 +31,7 @@ export async function listVersions(userId: string, id: string) { return forUser(
 export function validPdf(bytes: Buffer, name: string) { if (bytes.length === 0 || bytes.length > policy.uploadBytes)
     throw new AppError(413, 'FILE_SIZE', `Upload a PDF between 1 byte and ${policy.uploadBytes / 1024 / 1024} MB.`); if (!/\.pdf$/i.test(name) || !bytes.subarray(0, 1024).includes(Buffer.from('%PDF-')))
     throw new AppError(415, 'UNSUPPORTED_FILE', 'Only valid PDF files are supported.'); }
-function safeName(name: string) { return name.replace(/[\x00-\x1f\x7f/\\]/g, '_').trim().slice(0, 255) || 'Document.pdf'; }
+function safeName(name: string) { return name.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069/\\]/g, '_').trim().slice(0, 255) || 'Document.pdf'; }
 export async function uploadDocument(userId: string, file: {
     originalname: string;
     buffer: Buffer;

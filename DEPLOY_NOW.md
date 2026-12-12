@@ -1,7 +1,14 @@
-# Existing reviewer deployment — current release
+# Existing reviewer deployment — engineered release
 
-The free reviewer service already exists at https://docground-review.onrender.com/ and uses `bpr-product/docground-virallens`, main. Do not create a new database, bucket, repository or service, rotate credentials, or rerun the cutover for this code-only release. After the consolidated installer passes its full typecheck, tests, static build and credential scan and pushes the commit, deploy that commit using the existing Render dashboard. Run `node scripts/verify-quality.mjs https://docground-review.onrender.com --run` once the intended commit is live. The instructions below are the original provisioning procedure, retained for historical/recovery reference only.
+The free reviewer service already exists at https://docground-review.onrender.com/ and uses `bpr-product/docground-virallens`, main. Do not create another database, bucket or service, rotate credentials, rerun cutover, or reset existing data. The integrated release installer is distributed outside the repository in `DocGround-engineered-release.zip`. From the existing `D:\leap\docground` checkout, with Docker Desktop running:
 
+```powershell
+node ..\DocGround-engineered-release\install-engineered-release.mjs --publish --migrate-review
+```
+
+It verifies the exact baseline or identical installed candidate, copies only intended changes, runs dependency-aware typecheck, 144 regression tests, static build, disposable PG16/pgvector integration, and credential/history scan. It commits and pushes without force. With the explicit migration flag, it verifies the existing review DB identity, role and original checksums, applies additive 004 and verifies runtime permissions. Owner credentials stay local. Do not deploy unless the installer succeeds. It preserves ignored environment files, data, Git history and existing infrastructure. In Render, manually deploy the new exact commit; check readiness and run the synthetic hosted acceptance test once. See `docs/system-design.md` and `docs/release-validation.md` for limits. No hosted deployment or provider migration has been performed by this source package.
+
+The provisioning instructions below are **historical/recovery-only**, not the current upgrade workflow.
 ---
 
 # DocGround: one-pass, zero-payment reviewer release

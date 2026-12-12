@@ -9,3 +9,7 @@ Record after the live acceptance suite and browser smoke tests pass. Use only sy
 5. Show the actual repository and executed test results. Mention limitations and the external provider privacy boundary.
 
 Decision to defend: knowledge lifecycle eligibility and tenant isolation belong in transactional application/database logic, not the language model. Retrieval excludes inactive versions before model context is created; final revision and evidence checks block stale writes; deletion revokes access before asynchronous cleanup. This sacrifices availability during replacement to preserve trust. It also provides a clear testable invariant independent of model quality.
+
+## Optional system-design demonstration (after deployment verification)
+
+Keep the main assignment demo short. After showing a verified unit price, repeat an equivalent price question and a quantity follow-up. Explain exact/restricted semantic reuse, current revision checks and deterministic arithmetic. Show aggregate measurements from `npm run metrics:review` only if actually collected; do not expose credentials, account IDs or private documents. Demonstrate replacement/deletion invalidation. Defend the decision to keep shared admission and cache in existing PostgreSQL: atomic counters across API/worker, no new paid infrastructure, conservative cache safety. State that free hosting and provider limits are bounded and that heuristic injection screening is not a malware sandbox.

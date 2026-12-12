@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import type { ParsedDocument } from '../documents/content.ts';
 
 export const LOCAL_PARSER_VERSION = 'poppler-tesseract-v2';
 const exec = promisify(execFile);
+const linuxLimits = process.platform === 'linux' && existsSync('/usr/bin/prlimit');
 const native = ['pdfinfo', 'pdftotext', 'pdftoppm', 'pdfimages', 'tesseract'] as const;
 type Command = typeof native[number];
 
@@ -19,10 +21,14 @@ type Command = typeof native[number];
 async function run(command: Command, args: string[], directory: string, signal: AbortSignal, timeout = 60_000) {
     signal.throwIfAborted();
     try {
-        const { stdout } = await exec(command, args, { cwd: directory, signal, timeout, killSignal: 'SIGKILL', maxBuffer: 24 * 1024 * 1024, encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', HOME: directory, TMPDIR: directory, OMP_THREAD_LIMIT: '1' } });
+        if(process.platform==='linux'&&process.env.NODE_ENV==='production'&&!linuxLimits)throw new AppError(503,'PARSER_UNAVAILABLE','Native resource limiter is unavailable.');
+        const executable=linuxLimits?'/usr/bin/prlimit':command;
+        const boundedArgs=linuxLimits?['--as=402653184','--cpu='+String(Math.ceil(timeout/1000)+5),'--fsize=67108864','--nofile=64','--',command,...args]:args;
+        const { stdout } = await exec(executable, boundedArgs, { cwd: directory, signal, timeout, killSignal: 'SIGKILL', maxBuffer: (process.env.DOCGROUND_FREE_HOSTING === '1' ? 8 : 24) * 1024 * 1024, encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', HOME: directory, TMPDIR: directory, OMP_THREAD_LIMIT: '1' } });
         signal.throwIfAborted();
         return stdout;
     } catch (e) {
+        if(e instanceof AppError)throw e;
         const error = e as { code?: string | number; killed?: boolean; stderr?: string };
         if (signal.aborted || error.killed) throw new AppError(503, 'PARSER_TIMEOUT', 'Document processing timed out or was interrupted.', true);
         if (error.code === 'ENOENT') throw new AppError(503, 'PARSER_UNAVAILABLE', 'Local document processing tools are unavailable. Contact the administrator.');
@@ -79,6 +85,7 @@ async function recognize(file: string, dir: string, page: number, signal: AbortS
 
 export async function parseLocalFile(file: string, dir: string, pageCount: number, signal: AbortSignal): Promise<ParsedDocument> {
     const blocks: ParsedDocument['blocks'] = [], warnings: string[] = [];
+    let extractedBytes=0;
     const ocrPages: number[] = [], uncertain: number[] = [], unreadable: number[] = [];
     const rasterAreas = imageAreas(await run('pdfimages', ['-list', file], dir, signal));
     for (let start = 1; start <= pageCount; start += 12) {
@@ -111,6 +118,8 @@ export async function parseLocalFile(file: string, dir: string, pageCount: numbe
             if (!selected?.words.length) { unreadable.push(page); continue; }
             const result = blocksFromPage(selected, page, method);
             trace('parser.page', { page, method, words: selected.words.length, textBlocks: result.blocks.filter(b => b.kind === 'text').length, tableRows: result.blocks.filter(b => b.kind === 'table').length, ambiguous: result.ambiguous });
+            extractedBytes+=Buffer.byteLength(JSON.stringify(result.blocks),'utf8');
+            if(extractedBytes>policy.maxChunks*policy.chunkChars*2)throw invalid('This document exceeds the extraction byte limit.','PARSER_LIMIT');
             blocks.push(...result.blocks);
             if (result.ambiguous) uncertain.push(page);
             if (blocks.length > policy.maxChunks * 2) throw invalid('This document exceeds the extraction block limit.', 'PARSER_LIMIT');

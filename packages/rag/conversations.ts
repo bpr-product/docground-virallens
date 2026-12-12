@@ -5,7 +5,7 @@ import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
 import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches } from '../providers/ai.ts';
-import { abstain, coverageMode } from './evidence.ts';
+import { abstain, coverageMode, screenEvidence } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
@@ -15,6 +15,12 @@ import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
 import { InFlightAnswers } from './in-flight.ts';
 import { currentHistory } from './history.ts';
+import { withChatAdmission } from '../providers/ai-gateway.ts';
+import { checkDeadline } from '../core/ai-budget.ts';
+import { answerKeys, boundEvidence, queryEmbeddingKey, type CacheKeys } from './cache-keys.ts';
+import { readCachedAnswer, readQueryEmbedding, writeCachedAnswer, writeQueryEmbedding } from '../database/rag-cache.ts';
+import { isApplicationOverride, guardedGuidance } from './input-guards.ts';
+import { verifiedUnitPrice } from './grounded-cost.ts';
 export type Conversation = {
     id: string;
     title: string;
@@ -58,18 +64,28 @@ async function scopeState(tx: Tx, scope: string[] | null) { const { rows } = awa
     throw conflict('A selected document is no longer available. Start a new conversation.'); return rows; }
 const inFlightAnswers = new InFlightAnswers<Message>();
 export function ask(userId: string, id: string, question: string, requestId: string): Promise<Message> {
-    return inFlightAnswers.run(JSON.stringify([userId, id, requestId]), question, () => answerQuestion(userId, id, question, requestId));
+    return inFlightAnswers.run(JSON.stringify([userId, id, requestId]), question, async () => {
+        // Social, metadata and explicit application-override requests never
+        // consume AI admission slots. Existing request-ID recovery is checked
+        // before admission, including when a different process saved the answer.
+        const route=routeQuestion(question);
+        if(isGreeting(question)||isApplicationOverride(question)||route.kind==='metadata'||route.kind==='guidance')return answerQuestion(userId,id,question,requestId);
+        const preflight=await forUser(userId,async(tx,ws)=>{await conversation(tx,id);return {ws,existing:await prior(tx,id,requestId,question)};});
+        if(preflight.existing)return preflight.existing;
+        return withChatAdmission(preflight.ws,()=>answerQuestion(userId,id,question,requestId));
+    });
 }
 async function answerQuestion(userId: string, id: string, question: string, requestId: string): Promise<Message> {
     const receivedAt = Date.now();
     trace('ask.received', { conversationId: id, clientRequestId: requestId, questionChars: question.length, question: traceContent(question) });
-    const route = isGreeting(question) ? { kind: 'guidance' as const } : routeQuestion(question);
+    const override=isApplicationOverride(question);
+    const route = isGreeting(question)||override ? { kind: 'guidance' as const } : routeQuestion(question);
     trace('ask.route', { conversationId: id, kind: route.kind, field: route.kind === 'metadata' ? route.field : undefined, topic: route.kind === 'discovery' ? traceContent(route.topic) : undefined });
     const start = await forUser(userId, async (tx, ws) => {
         const revision = await lockWorkspace(tx, ws);
         const c = await conversation(tx, id);
         const existing = await prior(tx, id, requestId, question);
-        if (existing) return { existing, revision, scope: c.documentIds, effectiveScope: c.documentIds, clarify: false, history: [] as HistoryTurn[], turn:undefined as HistoryTurn|undefined, ready: 0, partialCount: 0, partialIds:[] as string[], unavailableCount: 0 };
+        if (existing) return { existing, workspaceId:ws, selected:[], revision, scope: c.documentIds, effectiveScope: c.documentIds, clarify: false, history: [] as HistoryTurn[], turn:undefined as HistoryTurn|undefined, ready: 0, partialCount: 0, partialIds:[] as string[], unavailableCount: 0 };
         await consume(tx, ws, 'answer', policy.answerRequestsPerHour);
         const docs = await scopeState(tx, c.documentIds);
         // Prior source IDs are stored by the server, not supplied by the browser or model.
@@ -84,13 +100,18 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             throw new AppError(409, 'REINDEX_REQUIRED', 'A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
         if (!resolution.clarify && (route.kind === 'content' || route.kind === 'discovery') && selected.some(d => d.active_version_id && !['ready', 'partial'].includes(d.status)))
             throw conflict('A document in this conversation is being updated or needs attention. Wait for it to finish, or start a chat with other documents.');
-        return { existing: null, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, turn, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id), unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
+        return { existing: null, workspaceId:ws, selected, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, turn, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id), unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
     });
     trace('ask.scope', { conversationId: id, revision: start.revision, selectedDocumentIds: start.scope, effectiveDocumentIds: start.effectiveScope, clarificationRequired: start.clarify, ready: start.ready, partialCount: start.partialCount, unavailableCount: start.unavailableCount, historyCount: start.history.length });
     if (start.existing) return start.existing;
     let answer: Answer = abstain();
     let dependencies: string[] = [];
-    if (isGreeting(question)) answer = greeting();
+    let keys:CacheKeys|null=null;
+    let cacheHit:false|'exact'|'semantic'=false;
+    let semanticAllowed=false;
+    let embeddingWrite:{key:string;vector:number[]}|undefined;
+    if(override)answer=guardedGuidance();
+    else if (isGreeting(question)) answer = greeting();
     else if (route.kind === 'guidance') answer = guidanceFor(question);
     // Metadata is read and saved atomically below. No embedding or LLM is needed.
     else if (route.kind === 'metadata') { /* handled in commit */ }
@@ -102,25 +123,60 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const context = contextualQuestion(question,start.turn);
         const query = route.kind === 'discovery' ? route.topic : context.query;
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
-        const [embedding] = await traced('search.embedding', { model: activeModels.embedding, dimensions: activeModels.dimensions }, () => embedTexts([query]));
-        if (!embedding) throw new AppError(503, 'EMBEDDING_UNAVAILABLE', 'Search is temporarily unavailable.', true);
-        const evidence = await forUser(userId, async (tx, ws) => {
-            if (await lockWorkspace(tx, ws) !== start.revision) throw conflict('Your documents changed. Please ask again.');
-            await conversation(tx, id);
-            return route.kind === 'discovery' ? retrieveDiscovery(tx, ws, start.effectiveScope, query, embedding) : retrieve(tx, ws, start.effectiveScope, query, embedding, question, start.ready, context.pinnedChunkIds);
-        });
-        dependencies = [...new Set(evidence.map(e => e.versionId))];
-        if (route.kind === 'discovery') answer = await discover(route.topic, evidence, start.ready, { propose: proposeDocumentMatches, verify: verifyClaims, review: reviewClaims });
-        else {
-            const result = await answerFromEvidence(context.prompt, evidence, { draft: draftAnswer, verify: verifyClaims }, { originalQuestion:question, previous:start.turn, resolved:!!start.turn || start.effectiveScope?.length===1, requiredDocumentIds:/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question)&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined });
-            answer = result.answer;
-            if (coverageMode(question,start.ready) && answer.claims.length) {
-                const covered=new Set(evidence.map(e=>e.documentId)).size;
-                if (covered<start.ready) answer={...answer,explanation:[answer.explanation,`Retrieved excerpts from ${covered} of ${start.ready} searchable documents; this is not an exhaustive comparison.`].filter(Boolean).join(' ')};
+        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,activeModels,!!start.turn):null;
+        const vectorKey=queryEmbeddingKey(query,start.revision,start.effectiveScope,activeModels.embedding);
+        const cached=await forUser(userId,async(tx,ws)=>{
+            if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
+            await conversation(tx,id);
+            await tx.query('SAVEPOINT cache_read');
+            try{
+                const answer=keys?await readCachedAnswer(tx,ws,start.revision,keys):null;
+                const vector=answer?null:await readQueryEmbedding(tx,ws,id,start.revision,vectorKey,activeModels.embedding,activeModels.dimensions);
+                await tx.query('RELEASE SAVEPOINT cache_read');
+                return {answer,vector};
+            }catch{
+                await tx.query('ROLLBACK TO SAVEPOINT cache_read');
+                await tx.query('RELEASE SAVEPOINT cache_read');
+                trace('rag.cache_read_failed');
+                return {answer:null,vector:null};
             }
-            trace('rag_answer', { retrievedChunks: evidence.length, retrievedVersions: dependencies.length, partialCoverage: start.partialCount + start.unavailableCount > 0, stage: result.stage, attempts: result.attempts, draftClaims: result.draftClaims, verifiedClaims: answer.claims.length });
+        });
+        if(cached.answer){
+            answer=cached.answer.answer;
+            dependencies=cached.answer.dependencies;
+            cacheHit=cached.answer.hit;
+            trace('rag.cache_hit',{kind:cacheHit,dependencies:dependencies.length});
+        }else{
+            trace('rag.cache_miss',{eligible:!!keys,embeddingHit:!!cached.vector});
+            checkDeadline();
+            const embedding=cached.vector??(await traced('search.embedding',{model:activeModels.embedding,dimensions:activeModels.dimensions},()=>embedTexts([query])))[0];
+            if(!embedding)throw new AppError(503,'EMBEDDING_UNAVAILABLE','Search is temporarily unavailable.',true);
+            if(!cached.vector)embeddingWrite={key:vectorKey,vector:embedding};
+            const retrieved=await forUser(userId,async(tx,ws)=>{
+                if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
+                await conversation(tx,id);
+                return route.kind==='discovery'?retrieveDiscovery(tx,ws,start.effectiveScope,query,embedding):retrieve(tx,ws,start.effectiveScope,query,embedding,question,start.ready,context.pinnedChunkIds);
+            });
+            const evidence=boundEvidence(retrieved);
+            dependencies=[...new Set(retrieved.map(e=>e.versionId))];
+            trace('rag.evidence_budget',{retrieved:retrieved.length,retained:evidence.length});
+            checkDeadline();
+            if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:proposeDocumentMatches,verify:verifyClaims,review:reviewClaims});
+            else{
+                const result=await answerFromEvidence(context.prompt,evidence,{draft:draftAnswer,verify:verifyClaims},{originalQuestion:question,previous:start.turn,resolved:!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question)&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
+                answer=result.answer;
+                // Semantic intent reuse requires independently proven unit price
+                // and one unambiguous source. Other questions use exact cache only.
+                const screened=keys?.semantic?screenEvidence(evidence):null;
+                semanticAllowed=!!screened&&screened.flagged===0&&start.ready===1&&start.partialCount===0&&start.unavailableCount===0&&verifiedUnitPrice(question,answer,screened.evidence);
+                if(coverageMode(question,start.ready)&&answer.claims.length){
+                    const covered=new Set(evidence.map(e=>e.documentId)).size;
+                    if(covered<start.ready)answer={...answer,explanation:[answer.explanation,`Retrieved excerpts from ${covered} of ${start.ready} searchable documents; this is not an exhaustive comparison.`].filter(Boolean).join(' ')};
+                }
+                trace('rag_answer',{retrievedChunks:evidence.length,retrievedVersions:dependencies.length,partialCoverage:start.partialCount+start.unavailableCount>0,stage:result.stage,attempts:result.attempts,draftClaims:result.draftClaims,verifiedClaims:answer.claims.length});
+            }
         }
-        if (answer.claims.length) {
+        if (!cacheHit && answer.claims.length) {
             const broad=route.kind==='discovery'||!!coverageMode(question,start.ready)||/\b(?:all|every|any|complete|across)\b/i.test(question);
             const citedPartial=new Set(answer.citations.filter(c=>start.partialIds.includes(c.documentId)).map(c=>c.documentId)).size;
             const partial=broad?start.partialCount:citedPartial;
@@ -131,8 +187,10 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             }
         }
     }
+    checkDeadline();
     const committed = await forUser(userId, async (tx, ws) => {
         const revision = await lockWorkspace(tx, ws);
+        checkDeadline();
         if (revision !== start.revision)
             throw conflict('Your documents changed while answering. Please ask again.');
         await conversation(tx, id);
@@ -157,6 +215,19 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             throw new Error('Missing inserted message');
         await tx.query(`INSERT INTO docground.message_dependencies(workspace_id,message_id,version_id) SELECT $1,$2,unnest($3::uuid[]) ON CONFLICT DO NOTHING`, [ws, m.id, dependencies]);
         await tx.query(`UPDATE docground.conversations SET title=CASE WHEN title='New conversation' THEN $2 ELSE title END,updated_at=now() WHERE id=$1`, [id, question.slice(0, 72)]);
+        if(!cacheHit&&(keys||embeddingWrite)){
+            await tx.query('SAVEPOINT optional_cache');
+            try{
+                if(keys)await writeCachedAnswer(tx,ws,revision,keys,m.id,answer,dependencies,semanticAllowed);
+                if(embeddingWrite)await writeQueryEmbedding(tx,ws,id,revision,embeddingWrite.key,activeModels.embedding,embeddingWrite.vector,activeModels.dimensions);
+                await tx.query('RELEASE SAVEPOINT optional_cache');
+            }catch{
+                await tx.query('ROLLBACK TO SAVEPOINT optional_cache');
+                await tx.query('RELEASE SAVEPOINT optional_cache');
+                trace('rag.cache_write_failed');
+            }
+        }
+        checkDeadline();
         trace('ask.persisted', { messageId: m.id, conversationId: id, clientRequestId: requestId, revision, status: answer.status, claims: answer.claims.length, citations: answer.citations.length, dependencies: dependencies.length });
         return m;
     });

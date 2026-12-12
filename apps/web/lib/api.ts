@@ -128,6 +128,11 @@ export const fileUrl = (id: string, versionId: string, page = 1) => `/api/v1/doc
 /** Friendly document error descriptions; server codes remain stable for diagnostics. */
 export function processingError(code: string | null): string {
     const messages: Record<string, string> = {
+        AI_BUSY: 'Waiting for shared AI capacity. Processing resumes automatically.',
+        AI_BUDGET_EXHAUSTED: 'Waiting for the shared AI allowance. Processing resumes automatically when available.',
+        AI_CIRCUIT_OPEN: 'AI service temporarily paused. Processing resumes automatically.',
+        AI_DEADLINE: 'Processing exceeded its time budget. Retry with a smaller PDF.',
+        AI_INPUT_BUDGET: 'The extracted content exceeds the AI input budget.',
         AI_AUTHORIZATION_FAILED: 'AI service credentials or model access need attention. Contact the administrator.',
         AI_QUOTA_EXHAUSTED: 'The AI service has reached its usage quota. Retry when the quota resets.',
         AI_RATE_LIMITED: 'The AI service is busy. Retry processing shortly.',

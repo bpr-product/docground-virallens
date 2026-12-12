@@ -1,7 +1,8 @@
-import type { AnswerDraft } from '../core/contracts.ts';
+import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import type { Evidence } from './evidence.ts';
 import type { HistoryTurn } from './routing.ts';
 import { multiplyDecimal, subtractDecimal } from './calculations.ts';
+import { unitPriceIntent } from './cache-keys.ts';
 
 const number='(?:\\d{1,3}(?:,\\d{3})+|\\d{1,12})(?:\\.\\d{1,6})?';
 const currency='(?:INR|USD|EUR|GBP|CAD|AUD|JPY|SGD|AED|Rs\\.?|₹|\\$|€|£)';
@@ -36,43 +37,76 @@ function rates(source:Evidence):Rate[] {
     return result;
 }
 
-/** A narrow deterministic operation, not a general math/price agent. The prior
- * answer must establish one item and one unit price, the user must request a
- * single explicit quantity, and its cited current chunk must still prove that
- * same rate. Conflicting retrieved rates, different units, taxes, and multi-item
- * calculations must be handled by the verified RAG pipeline or clarification. */
-export function groundedUnitCost(question:string,previous:HistoryTurn|undefined,evidence:Evidence[]):AnswerDraft|null {
-    if(!previous||previous.status!=='answered'||!previous.citations?.length||previous.sources.length!==1)return null;
-    if(!/\b(?:price|cost|rate)\b/i.test(previous.question)||! /\b(?:price|cost|total|pay)\b/i.test(question))return null;
-    if(!/\b(?:that|this|same|it)\b/i.test(question)||/\b(?:tax|gst|vat|discount|shipping|delivery|waste|markup|margin|convert|compare|difference|and|or|additional|extra|including|excluding|after|before)\b/i.test(question))return null;
-    const q=question.normalize('NFKC');
+function moneyMatches(text:string,rate:Rate):boolean {
+    const prior=text.normalize('NFKC');
+    const money=new RegExp(`(?:(${currency})\\s*(${number})|(${number})\\s*(${currency}))`,'giu');
+    const amounts=[...prior.matchAll(money)];
+    if(amounts.length!==1||numeric(amounts[0]![2]??amounts[0]![3]!)!==numeric(rate.amount)||currencyName(amounts[0]![1]??amounts[0]![4]!)!==rate.currency)return false;
+    return contains(prior,rate.item)&&(new RegExp(`\\bper\\s+${escape(rate.unit)}s?\\b`,'i').test(prior)||new RegExp(`/\\s*${escape(rate.unit)}s?\\b`,'i').test(prior));
+}
+function explicitRates(item:string,evidence:Evidence[]){return evidence.flatMap(e=>rates(e).filter(r=>r.item===item).map(rate=>({rate,e})));}
+function equivalent(a:Rate,b:Rate){return numeric(a.amount)===numeric(b.amount)&&a.currency===b.currency&&a.unit===b.unit;}
+/** A small fast path for a plain unit-price request in one fully searchable
+ * selected document. Ambiguous or unsupported formats use verified RAG. */
+export function groundedDirectPrice(question:string,evidence:Evidence[]):AnswerDraft|null {
+    const item=unitPriceIntent(question);if(!item)return null;
+    const matches=explicitRates(item,evidence),first=matches[0];
+    if(!first||matches.some(m=>m.e.documentId!==first.e.documentId||m.e.versionId!==first.e.versionId||!equivalent(m.rate,first.rate)))return null;
+    return {status:'answered',claims:[{text:`${first.rate.item} costs ${first.rate.amount} ${first.rate.currency} per ${first.rate.unit}.`,supports:[{evidenceId:first.e.id,quote:first.rate.quote}]}],explanation:''};
+}
+/** Only an independently verified single-source unit-rate answer with current
+ * source evidence is eligible for semantic intent reuse. Never reuse based on
+ * approximate vector similarity or a model's unverified equivalence claim. */
+export function verifiedUnitPrice(question:string,answer:Answer,evidence:Evidence[]):boolean {
+    const item=unitPriceIntent(question);
+    if(!item||answer.status!=='answered'||answer.claims.length!==1||!answer.citations.length)return false;
+    const matches=explicitRates(item,evidence),first=matches[0];
+    if(!first||matches.some(m=>m.e.documentId!==first.e.documentId||m.e.versionId!==first.e.versionId||!equivalent(m.rate,first.rate)))return false;
+    // Require the exact deterministic rate statement and full source-rate
+    // quotation, not just the presence of a number in an arbitrary sentence.
+    const canonical=`${first.rate.item} costs ${first.rate.amount} ${first.rate.currency} per ${first.rate.unit}.`;
+    return normalize(answer.claims[0]!.text)===normalize(canonical)&&answer.citations.every(c=>matches.some(m=>m.e.chunkId===c.chunkId&&m.e.documentId===c.documentId&&m.e.versionId===c.versionId&&normalize(c.quote)===normalize(m.rate.quote)));
+}
+function quantityQuestion(question:string):{qty:string;unit:string}|null{
+    const q=question.normalize('NFKC').trim();
+    if(/\b(?:tax|gst|vat|discount|shipping|delivery|waste|markup|margin|convert|compare|difference|or|additional|extra|including|excluding|after|before)\b/i.test(q))return null;
+    const elliptical=new RegExp(`^(?:what about|how about|and)\\s+(${number})\\s+([\\p{L}]+)[?!.]*$`,'iu').exec(q);
+    if(elliptical){const qty=elliptical[1]!;return Number(numeric(qty))>0&&Number(numeric(qty))<=1e9?{qty,unit:unitName(elliptical[2]!)}:null;}
+    if(!/\b(?:price|cost|total|pay)\b/i.test(q)||!/\b(?:that|this|same|it)\b/i.test(q)||/\band\b/i.test(q))return null;
     const quantities=[...q.matchAll(new RegExp(`(?<![\\p{L}\\p{N}.,-])(${number})\\s+([\\p{L}]+)\\b`,'gu'))];
     if(quantities.length!==1)return null;
-    const qty=quantities[0]![1]!,askedUnit=unitName(quantities[0]![2]!);
-    if(Number(numeric(qty))<=0||Number(numeric(qty))>1e9)return null;
-    const remainder=q.replace(quantities[0]![0],' ');
-    if(/\d/.test(remainder))return null;
+    const qty=quantities[0]![1]!;
+    if(Number(numeric(qty))<=0||Number(numeric(qty))>1e9||/\d/.test(q.replace(quantities[0]![0],' ')))return null;
+    return {qty,unit:unitName(quantities[0]![2]!)};
+}
+function priorCalculationMatches(previous:HistoryTurn,rate:Rate):boolean{
+    const prior=quantityQuestion(previous.question);if(!prior||(prior.unit!=='unit'&&prior.unit!==rate.unit))return false;
+    const expected=multiplyDecimal(prior.qty,rate.amount);if(expected===null)return false;
+    // Validate the entire prior deterministic equation, subject, currency, UOM
+    // and quantity. The total is never interpreted as the next unit price.
+    const match=new RegExp(`^(${number}) × (${number}) ${escape(rate.currency)} = (${number}) ${escape(rate.currency)} for ${escape(rate.item)}, using the listed price per ${escape(rate.unit)}\\.$`,'u').exec(previous.answer.trim());
+    return !!match&&numeric(match[1]!)===numeric(prior.qty)&&numeric(match[2]!)===numeric(rate.amount)&&numeric(match[3]!)===numeric(expected);
+}
+/** Re-read the current cited source for each follow-up, including repeated
+ * quantity-only follow-ups. No previous total is used as a new unit price. */
+export function groundedUnitCost(question:string,previous:HistoryTurn|undefined,evidence:Evidence[]):AnswerDraft|null {
+    if(!previous||previous.status!=='answered'||!previous.citations?.length||previous.sources.length!==1)return null;
+    const requested=quantityQuestion(question);if(!requested)return null;
     const previousSource=previous.sources[0]!;
     const matching=evidence.filter(e=>e.documentId===previousSource.documentId&&e.versionId===previousSource.versionId);
     const allRates=matching.flatMap(e=>rates(e).map(rate=>({rate,e})));
     const eligible=allRates.filter(({rate,e})=>{
-        if(!contains(previous.question,rate.item)||!contains(previous.answer,rate.item))return false;
         if(!previous.citations!.some(c=>c.chunkId===e.chunkId&&c.documentId===e.documentId&&c.versionId===e.versionId&&normalize(e.content).includes(normalize(c.quote))))return false;
-        // The verified previous answer must actually refer to this amount, currency
-        // and UOM, rather than an unrelated quantity appearing in the same table.
-        const prior=previous.answer.normalize('NFKC');
-        const money=new RegExp(`(?:(${currency})\\s*(${number})|(${number})\\s*(${currency}))`,'giu');
-        const amounts=[...prior.matchAll(money)];
-        if(amounts.length!==1||numeric(amounts[0]![2]??amounts[0]![3]!)!==numeric(rate.amount)||currencyName(amounts[0]![1]??amounts[0]![4]!)!==rate.currency)return false;
-        return new RegExp(`\\bper\\s+${escape(rate.unit)}s?\\b`,'i').test(prior)||new RegExp(`/\\s*${escape(rate.unit)}s?\\b`,'i').test(prior);
+        const unitPrice=/\b(?:price|cost|rate)\b/i.test(previous.question)&&contains(previous.question,rate.item)&&moneyMatches(previous.answer,rate);
+        return unitPrice||priorCalculationMatches(previous,rate);
     });
     if(!eligible.length)return null;
     const {rate,e}=eligible[0]!;
-    if(allRates.some(({rate:other})=>other.item.toLowerCase()===rate.item.toLowerCase()&&(numeric(other.amount)!==numeric(rate.amount)||other.currency!==rate.currency||other.unit!==rate.unit)))return null;
-    if(askedUnit!=='unit'&&askedUnit!==rate.unit)return null;
-    const total=multiplyDecimal(qty,rate.amount);
+    if(eligible.some(v=>v.rate.item!==rate.item||!equivalent(v.rate,rate))||allRates.some(({rate:other})=>other.item.toLowerCase()===rate.item.toLowerCase()&&!equivalent(other,rate)))return null;
+    if(requested.unit!=='unit'&&requested.unit!==rate.unit)return null;
+    const total=multiplyDecimal(requested.qty,rate.amount);
     if(total===null)return null;
-    return {status:'answered',claims:[{text:`${qty} × ${rate.amount} ${rate.currency} = ${total} ${rate.currency} for ${rate.item}, using the listed price per ${rate.unit}.`,supports:[{evidenceId:e.id,quote:rate.quote}]}],explanation:''};
+    return {status:'answered',claims:[{text:`${requested.qty} × ${rate.amount} ${rate.currency} = ${total} ${rate.currency} for ${rate.item}, using the listed price per ${rate.unit}.`,supports:[{evidenceId:e.id,quote:rate.quote}]}],explanation:''};
 }
 
 /** Compare an explicitly named item across the explicitly requested documents.

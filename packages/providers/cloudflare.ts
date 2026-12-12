@@ -1,6 +1,7 @@
 import { aiModels } from './ai-models.ts';
 import { badProviderResponse, extractProviderCodes, providerError } from './provider-errors.ts';
 import { AppError } from '../core/errors.ts';
+import { readProviderUsage, type TokenUsage } from '../core/ai-budget.ts';
 
 type Options = { accountId: string; token: string; timeoutMs: number; fetcher?: typeof fetch };
 type JsonRecord = Record<string, unknown>;
@@ -40,11 +41,13 @@ export class CloudflareAI {
             throw providerError(undefined);
         }
     }
-    async embed(values: string[], signal?: AbortSignal): Promise<number[][]> {
+    async embed(values: string[], signal?: AbortSignal, report?: (usage:TokenUsage)=>void): Promise<number[][]> {
         if (!values.length) return [];
         const data = object(await this.#post('/v1/embeddings', { model: aiModels.cloudflare.embedding, input: values }, signal));
         // The compatible endpoint returns index + embedding, not the native result.data shape.
         if (!Array.isArray(data.data) || data.data.length !== values.length) throw badProviderResponse();
+        const usage=readProviderUsage(data.usage,'embedding');
+        if(usage)report?.(usage);
         const ordered: number[][] = [];
         const seen = new Set<number>();
         for (const item of data.data) {
@@ -55,12 +58,14 @@ export class CloudflareAI {
         }
         return ordered;
     }
-    async structured(schema: Record<string, unknown>, system: string, prompt: string, maxTokens: number): Promise<unknown> {
+    async structured(schema: Record<string, unknown>, system: string, prompt: string, maxTokens: number, signal?:AbortSignal, report?: (usage:TokenUsage)=>void): Promise<unknown> {
         const data = object(await this.#post(`/run/${aiModels.cloudflare.generation}`, {
             messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
             response_format: { type: 'json_schema', json_schema: schema },
             max_tokens: maxTokens, temperature: 0, stream: false,
-        }));
+        },signal));
+        const usage=readProviderUsage(object(data.result).usage??data.usage,'generation');
+        if(usage)report?.(usage);
         const response = object(data.result).response;
         if (typeof response === 'string') {
             try { return JSON.parse(response); } catch { throw badProviderResponse(); }

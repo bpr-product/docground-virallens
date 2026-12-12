@@ -1,0 +1,144 @@
+/** Run ONLY against a dedicated, disposable local PostgreSQL/pgvector database.
+ * Never point this test or its migration step at Neon or the reviewer database. */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import type {Answer} from '../../packages/core/contracts.ts';
+import {AppError} from '../../packages/core/errors.ts';
+const target=new URL(process.env.DATABASE_URL??'postgresql://localhost/invalid');
+if(process.env.AI_PROVIDER!=='cloudflare'||process.env.DOCGROUND_SYSTEM_TEST!=='1'||!['127.0.0.1','localhost','[::1]'].includes(target.hostname)||target.protocol!=='postgresql:'||target.pathname!=='/docground_system_test'||!!target.search||!!target.hash||(process.env.MIGRATION_DATABASE_URL&&process.env.MIGRATION_DATABASE_URL!==process.env.DATABASE_URL))throw new Error('Use DOCGROUND_SYSTEM_TEST=1 with a dedicated local docground_system_test database only.');
+const {forUser,queueTransaction,transaction,lockWorkspace,bumpRevision,pool}=await import('../../packages/database/db.ts');
+const {acquireChat,releaseChat,reserveCall,settleCall,checkAiSchema,purgeExpiredAiState}=await import('../../packages/database/ai-admission.ts');
+const {aiPolicy,budgetLimits,chargeMilli}=await import('../../packages/core/ai-budget.ts');
+const {guardedAI,withChatAdmission}=await import('../../packages/providers/ai-gateway.ts');
+const {readCachedAnswer,writeCachedAnswer,readQueryEmbedding,writeQueryEmbedding}=await import('../../packages/database/rag-cache.ts');
+const expected=(code:string)=>(error:unknown)=>error instanceof AppError&&error.code===code;
+const users=[randomUUID(),randomUUID(),randomUUID()];
+const ids:string[]=[];
+const estimate={kind:'generation' as const,input:100,output:100};
+async function meter(provider:string,subject='*'){
+    return queueTransaction(async tx=>{const {rows:[row]}=await tx.query<{spent:string;reported:string;calls:string}>(`SELECT spent_milli::text AS spent,reported_calls::text AS reported,calls::text AS calls FROM docground.ai_meter WHERE provider=$1 AND subject=$2 AND day=(clock_timestamp() AT TIME ZONE 'UTC')::date`,[provider,subject]);return row;});
+}
+test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',async t=>{
+    try{
+        await checkAiSchema();
+        // This global cleanup is intentionally restricted to the disposable test DB.
+        await queueTransaction(async tx=>{await tx.query('DELETE FROM docground.ai_leases');await tx.query('DELETE FROM docground.ai_meter');await tx.query('DELETE FROM docground.ai_control');});
+        for(const user of users)ids.push(await forUser(user,async(_tx,ws)=>ws));
+        const [a,b,c]=ids as [string,string,string];
+        await t.test('one concurrent request per workspace; lease expiry recovers capacity',async()=>{
+            const both=await Promise.allSettled([acquireChat('cloudflare',a),acquireChat('cloudflare',a)]);
+            assert.equal(both.filter(r=>r.status==='fulfilled').length,1);
+            const rejected=both.find(r=>r.status==='rejected');assert.ok(rejected&&rejected.status==='rejected'&&expected('AI_BUSY')(rejected.reason));
+            const lease=both.find(r=>r.status==='fulfilled');assert.ok(lease&&lease.status==='fulfilled');
+            await queueTransaction(async tx=>{await tx.query(`UPDATE docground.ai_leases SET expires_at=now()-interval '1 second' WHERE id=$1`,[lease.value]);});
+            const recovered=await acquireChat('cloudflare',a);assert.notEqual(recovered,lease.value);await releaseChat('cloudflare',recovered);
+            if(aiPolicy.chats===2){const first=await acquireChat('cloudflare',a),second=await acquireChat('cloudflare',b);try{await assert.rejects(acquireChat('cloudflare',c),expected('AI_BUSY'));}finally{await releaseChat('cloudflare',first);await releaseChat('cloudflare',second);}}
+        });
+        await t.test('reserves shared capacity atomically; reconciles exactly once',async()=>{
+            const r=await reserveCall('cloudflare',a,'chat',estimate);
+            assert.equal(Number((await meter('cloudflare'))?.spent),chargeMilli('cloudflare','generation',estimate));
+            await settleCall(r,{input:60,output:10},null);
+            await settleCall(r,{input:60,output:10},null);
+            const actual=chargeMilli('cloudflare','generation',{input:60,output:10});
+            assert.equal(Number((await meter('cloudflare'))?.spent),actual);
+            assert.equal(Number((await meter('cloudflare',a))?.spent),actual);
+            assert.equal(Number((await meter('cloudflare'))?.reported),1);
+            const failed=await reserveCall('cloudflare',b,'chat',estimate);await settleCall(failed,undefined,'AI_INVALID_RESPONSE');
+            assert.equal(Number((await meter('cloudflare'))?.spent),actual+failed.reserved);
+            const expired=await reserveCall('cloudflare',b,'chat',estimate);
+            await queueTransaction(async tx=>{await tx.query(`UPDATE docground.ai_leases SET expires_at=now()-interval '1 second' WHERE id=$1`,[expired.id]);});
+            await settleCall(expired,{input:1,output:1},null);
+            assert.equal(Number((await meter('cloudflare'))?.spent),actual+failed.reserved+expired.reserved);
+        });
+        await t.test('concurrent reservations cannot overspend the same workspace allowance',async()=>{
+            const limits=budgetLimits('openai','chat');
+            // Synthetic metering inputs, not real provider calls or model prompts.
+            const near={kind:'embedding' as const,input:Math.floor(limits.workspace/1000*.7),output:0};
+            const both=await Promise.allSettled([reserveCall('openai',a,'chat',near),reserveCall('openai',a,'chat',near)]);
+            const ok=both.filter(r=>r.status==='fulfilled');assert.equal(ok.length,1);
+            assert.ok(both.some(r=>r.status==='rejected'&&expected('AI_BUDGET_EXHAUSTED')(r.reason)));
+            for(const r of ok)if(r.status==='fulfilled')await settleCall(r.value,undefined,'AI_INVALID_RESPONSE');
+            assert.ok(Number((await meter('openai',a))?.spent)<=limits.workspace);
+            assert.ok(Number((await meter('openai'))?.spent)<=limits.global);
+        });
+        await t.test('old successful call cannot close a newer outage circuit',async()=>{
+            const old=await reserveCall('cloudflare',a,'chat',estimate);
+            const newer=await reserveCall('cloudflare',b,'chat',estimate);
+            await settleCall(newer,undefined,'AI_RATE_LIMITED');await settleCall(old,{input:1,output:1},null);
+            await assert.rejects(reserveCall('cloudflare',a,'chat',estimate),expected('AI_CIRCUIT_OPEN'));
+            await queueTransaction(async tx=>{await tx.query(`UPDATE docground.ai_control SET open_until=now()-interval '1 second' WHERE provider='cloudflare'`);});
+            const probe=await reserveCall('cloudflare',a,'chat',estimate);
+            await assert.rejects(reserveCall('cloudflare',b,'chat',estimate),expected('AI_CIRCUIT_OPEN'));
+            await settleCall(probe,{input:1,output:1},null);
+            const healthy=await reserveCall('cloudflare',b,'chat',estimate);await settleCall(healthy,{input:1,output:1},null);
+        });
+        await t.test('the gateway refuses unadmitted inference and meters admitted calls',async()=>{
+            let executed=0;
+            await assert.rejects(guardedAI(estimate,async()=>{executed++;return 1;}),expected('AI_CONTEXT_REQUIRED'));
+            assert.equal(executed,0);
+            const before=Number((await meter('cloudflare'))?.calls??0);
+            const result=await withChatAdmission(a,()=>guardedAI(estimate,async(_signal,report)=>{executed++;report({input:8,output:2});return 7;}));
+            assert.equal(result,7);assert.equal(executed,1);
+            assert.equal(Number((await meter('cloudflare'))?.calls),before+1);
+        });
+        const doc=randomUUID(),version=randomUUID(),chunk=randomUUID(),conversation=randomUUID(),message=randomUUID(),citation=randomUUID();
+        const keys={exact:'a'.repeat(64),semantic:'b'.repeat(64)},vectorKey='c'.repeat(64);
+        const answer:Answer={status:'answered',explanation:'',claims:[{text:'RF-240 costs 1,450 INR per sheet.',citationIds:[citation]}],citations:[{id:citation,chunkId:chunk,documentId:doc,versionId:version,documentName:'Synthetic.pdf',pageNumber:1,claimIndex:0,quote:'RF-240 costs 1,450 INR per sheet.'}]};
+        let revision='0';
+        await t.test('seed exact and semantic cache under real RLS and composite foreign keys',async()=>{
+            await forUser(users[0]!,async(tx,ws)=>{
+                revision=await lockWorkspace(tx,ws);
+                await tx.query(`INSERT INTO docground.documents(id,workspace_id,name,status) VALUES($1,$2,'Synthetic.pdf','ready')`,[doc,ws]);
+                await tx.query(`INSERT INTO docground.versions(id,workspace_id,document_id,number,storage_key,checksum,byte_size,status) VALUES($1,$2,$3,1,$1::uuid::text,'synthetic',1,'ready')`,[version,ws,doc]);
+                await tx.query(`UPDATE docground.documents SET active_version_id=$2 WHERE id=$1`,[doc,version]);
+                await tx.query(`INSERT INTO docground.chunks(id,workspace_id,version_id,ordinal,page_number,kind,content) VALUES($1,$2,$3,0,1,'text',$4)`,[chunk,ws,version,answer.claims[0]!.text]);
+                await tx.query(`INSERT INTO docground.conversations(id,workspace_id,document_ids) VALUES($1,$2,ARRAY[$3::uuid])`,[conversation,ws,doc]);
+                await tx.query(`INSERT INTO docground.messages(id,workspace_id,conversation_id,request_id,question,answer,knowledge_revision) VALUES($1,$2,$3,$4,'Price?', $5,$6)`,[message,ws,conversation,randomUUID(),JSON.stringify(answer),revision]);
+                await tx.query(`INSERT INTO docground.message_dependencies(workspace_id,message_id,version_id) VALUES($1,$2,$3)`,[ws,message,version]);
+                await writeCachedAnswer(tx,ws,revision,keys,message,answer,[version],true);
+                await writeQueryEmbedding(tx,ws,conversation,revision,vectorKey,'synthetic',[0,1],2);
+                const hit=await readCachedAnswer(tx,ws,revision,keys);assert.equal(hit?.hit,'exact');assert.notEqual(hit?.answer.citations[0]?.id,citation);
+                assert.equal((await readCachedAnswer(tx,ws,revision,{exact:'d'.repeat(64),semantic:keys.semantic}))?.hit,'semantic');
+                assert.deepEqual(await readQueryEmbedding(tx,ws,conversation,revision,vectorKey,'synthetic',2),[0,1]);
+                assert.equal(await readQueryEmbedding(tx,ws,conversation,revision,vectorKey,'other',2),null);
+            });
+        });
+        await t.test('other tenant cannot read or write cached content; role boundaries enforced',async()=>{
+            await forUser(users[1]!,async(tx,ws)=>{
+                assert.equal(await readCachedAnswer(tx,ws,revision,keys),null);
+                assert.equal(await readCachedAnswer(tx,a,revision,keys),null);
+                assert.equal(await readQueryEmbedding(tx,a,conversation,revision,vectorKey,'synthetic',2),null);
+            });
+            await assert.rejects(forUser(users[1]!,async(tx)=>{await tx.query(`INSERT INTO docground.answer_cache(workspace_id,cache_key,revision,message_id,dependency_count,expires_at) VALUES($1,$2,$3,$4,1,now()+interval '1 minute')`,[a,'e'.repeat(64),revision,message]);}));
+            await assert.rejects(forUser(users[0]!,async tx=>{await tx.query('SELECT * FROM docground.ai_meter');}));
+            await assert.rejects(queueTransaction(async tx=>{await tx.query('SELECT * FROM docground.answer_cache');}));
+            await assert.rejects(queueTransaction(async tx=>{await tx.query('SELECT * FROM docground.messages');}));
+            const blocked=await queueTransaction(async tx=>tx.query('DELETE FROM docground.answer_cache WHERE expires_at>now()'));assert.equal(blocked.rowCount,0);
+            await forUser(users[0]!,async tx=>{await tx.query(`UPDATE docground.query_embedding_cache SET expires_at=now()-interval '1 second'`);});
+            await purgeExpiredAiState();
+            await forUser(users[0]!,async(tx,ws)=>{assert.equal((await tx.query('SELECT cache_key FROM docground.query_embedding_cache')).rowCount,0);assert.equal((await tx.query('SELECT cache_key FROM docground.answer_cache')).rowCount,1);await writeQueryEmbedding(tx,ws,conversation,revision,vectorKey,'synthetic',[0,1],2);});
+        });
+        await t.test('stale dependency, TTL and revision fences prevent reuse; source deletion cascades',async()=>{
+            await forUser(users[0]!,async(tx,ws)=>{
+                await lockWorkspace(tx,ws);
+                await tx.query(`UPDATE docground.versions SET status='suspended' WHERE id=$1`,[version]);
+                assert.equal(await readCachedAnswer(tx,ws,revision,keys),null);
+                await tx.query(`UPDATE docground.versions SET status='ready' WHERE id=$1`,[version]);
+                await tx.query(`UPDATE docground.answer_cache SET expires_at=now()-interval '1 second' WHERE workspace_id=$1`,[ws]);
+                assert.equal(await readCachedAnswer(tx,ws,revision,keys),null);
+                await writeCachedAnswer(tx,ws,revision,keys,message,answer,[version],true);
+                await bumpRevision(tx,ws);
+                assert.equal((await tx.query('SELECT cache_key FROM docground.answer_cache')).rowCount,0);
+                assert.equal((await tx.query('SELECT cache_key FROM docground.query_embedding_cache')).rowCount,0);
+                await writeQueryEmbedding(tx,ws,conversation,await lockWorkspace(tx,ws),vectorKey,'synthetic',[0,1],2);
+                await tx.query('DELETE FROM docground.conversations WHERE id=$1',[conversation]);
+                assert.equal((await tx.query('SELECT cache_key FROM docground.query_embedding_cache')).rowCount,0);
+            });
+        });
+    }finally{
+        // The integration test uses the local database owner, not the hosted runtime.
+        await transaction(async tx=>{await tx.query('DELETE FROM docground.workspaces WHERE owner_id=ANY($1::text[])',[users]);}).catch(()=>{});
+        await pool.end();
+    }
+});

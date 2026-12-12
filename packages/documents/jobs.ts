@@ -8,6 +8,8 @@ import { readFile, removeFile } from '../providers/storage.ts';
 import { parsePdf, activeParserVersion } from '../providers/parser.ts';
 import { buildChunks } from './content.ts';
 import { activeModels, embedTexts } from '../providers/ai.ts';
+import { withIngestionAdmission } from '../providers/ai-gateway.ts';
+import { isWorkerAdmissionError } from '../core/ai-budget.ts';
 export interface Job {
     id: string;
     workspace_id: string;
@@ -45,7 +47,7 @@ async function ingest(job: Job, signal: AbortSignal) {
         // The extraction is independent of embedding identity. Never reuse vectors from another model.
         if (v.embedding_model !== activeModels.embedding)
             await tx.query('UPDATE docground.chunks SET embedding=NULL WHERE version_id=$1', [job.version_id]);
-        await tx.query(`UPDATE docground.versions SET status='embedding',embedding_model=$2 WHERE id=$1`, [job.version_id, activeModels.embedding]);
+        await tx.query(`UPDATE docground.versions SET status='embedding',error_code=NULL,embedding_model=$2 WHERE id=$1`, [job.version_id, activeModels.embedding]);
         return { ...v, resume: true };
     } await tx.query(`UPDATE docground.versions SET status='extracting' WHERE id=$1`, [job.version_id]); return { ...v, resume: false }; });
     trace('ingest.started', { resumed: initial.resume, previousParser: initial.parser, parser: activeParserVersion, model: activeModels.embedding, dimensions: activeModels.dimensions });
@@ -64,7 +66,7 @@ async function ingest(job: Job, signal: AbortSignal) {
                 const batch = chunks.slice(start, start + 100).map(c => ({ ordinal: c.ordinal, page_number: c.pageNumber, kind: c.kind, content: c.text, source: c.source ?? {} }));
                 await tx.query(`INSERT INTO docground.chunks(workspace_id,version_id,ordinal,page_number,kind,content,source) SELECT $1,$2,x.ordinal,x.page_number,x.kind,x.content,x.source FROM jsonb_to_recordset($3::jsonb) AS x(ordinal int,page_number int,kind text,content text,source jsonb)`, [job.workspace_id, job.version_id, JSON.stringify(batch)]);
             }
-            await tx.query(`UPDATE docground.versions SET status='embedding',page_count=$2,parser=$3,embedding_model=$4,warnings=$5 WHERE id=$1`, [job.version_id, parsed.pageCount, parsed.parser, activeModels.embedding, JSON.stringify(parsed.warnings)]);
+            await tx.query(`UPDATE docground.versions SET status='embedding',error_code=NULL,page_count=$2,parser=$3,embedding_model=$4,warnings=$5 WHERE id=$1`, [job.version_id, parsed.pageCount, parsed.parser, activeModels.embedding, JSON.stringify(parsed.warnings)]);
         });
         trace('ingest.chunks_persisted', { count: chunks.length });
     }
@@ -78,7 +80,7 @@ async function ingest(job: Job, signal: AbortSignal) {
         if (!rows.length)
             break;
         batchNumber++;
-        const vectors = await traced('ingest.embedding_batch', { batch: batchNumber, count: rows.length, model: activeModels.embedding, inputCharacters: rows.reduce((n,r) => n + r.content.length, 0) }, () => embedTexts(rows.map(r => r.content), signal));
+        const vectors = await traced('ingest.embedding_batch', { batch: batchNumber, count: rows.length, model: activeModels.embedding, inputCharacters: rows.reduce((n,r) => n + r.content.length, 0) }, () => withIngestionAdmission(job.workspace_id,signal,()=>embedTexts(rows.map(r => r.content), signal)));
         signal.throwIfAborted();
         await scoped(job, async (tx) => { await ensurePending(tx, job); const data = rows.map((row, i) => ({ id: row.id, embedding: `[${vectors[i]!.join(',')}]` })); await tx.query(`UPDATE docground.chunks c SET embedding=x.embedding::vector FROM jsonb_to_recordset($1::jsonb) AS x(id uuid,embedding text) WHERE c.id=x.id AND c.version_id=$2 AND c.embedding IS NULL`, [JSON.stringify(data), job.version_id]); });
         trace('ingest.embeddings_persisted', { batch: batchNumber, count: vectors.length, dimensions: vectors[0]?.length });
@@ -155,17 +157,18 @@ export async function runJob(job: Job, signal: AbortSignal) {
     catch (e) {
         if (e instanceof LeaseLost)
             return;
-        const deferred = e instanceof Deferred;
+        const admissionDeferred=job.kind==='ingest'&&isWorkerAdmissionError(e);
+        const deferred = e instanceof Deferred || admissionDeferred;
         const retry = deferred || ((!(e instanceof AppError) || e.retryable) && job.attempts < policy.maxAttempts);
-        const code = deferred ? 'DEFERRED' : e instanceof AppError ? e.code : 'PROCESSING_FAILED';
+        const code = e instanceof Deferred ? 'DEFERRED' : e instanceof AppError ? e.code : 'PROCESSING_FAILED';
         trace('job_failure', { jobId: job.id, kind: job.kind, attempt: job.attempts, code, retry });
         try {
             await scoped(job, async (tx) => {
                 if (retry) {
-                    const delay = deferred ? e.seconds : Math.min(300, 2 ** job.attempts * 5) + Math.floor(Math.random() * 5);
+                    const delay = e instanceof Deferred ? e.seconds : admissionDeferred ? (code==='AI_BUDGET_EXHAUSTED'||code==='AI_QUOTA_EXHAUSTED'?300:30)+Math.floor(Math.random()*10) : Math.min(300, 2 ** job.attempts * 5) + Math.floor(Math.random() * 5);
                     await tx.query(`UPDATE docground.jobs SET status='queued',available_at=now()+($3*interval '1 second'),lease_until=NULL,lease_token=NULL,last_error=$4,attempts=attempts-($5::int) WHERE id=$1 AND lease_token=$2`, [job.id, job.lease_token, delay, code, deferred ? 1 : 0]);
                     if (job.kind === 'ingest')
-                        await tx.query(`UPDATE docground.versions SET status='queued' WHERE id=$1`, [job.version_id]);
+                        await tx.query(`UPDATE docground.versions SET status='queued',error_code=$2 WHERE id=$1`, [job.version_id,admissionDeferred?code:null]);
                 }
                 else {
                     await tx.query(`UPDATE docground.jobs SET status='failed',lease_until=NULL,lease_token=NULL,last_error=$3 WHERE id=$1 AND lease_token=$2`, [job.id, job.lease_token, code]);

@@ -2,7 +2,7 @@ import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { trace, traceContent, traced } from '../core/trace.ts';
 import { abstain, validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { checkExplicitCalculations } from './calculations.ts';
-import { groundedUnitCost, groundedPriceComparison } from './grounded-cost.ts';
+import { groundedUnitCost, groundedPriceComparison, groundedDirectPrice } from './grounded-cost.ts';
 import type { HistoryTurn } from './routing.ts';
 import { AppError } from '../core/errors.ts';
 
@@ -29,7 +29,7 @@ type AnsweringProvider = {
     draft: (question: string, evidence: Evidence[], reason?: DraftReason) => Promise<AnswerDraft>;
     verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>;
 };
-type AnswerContext = {originalQuestion?:string;previous?:HistoryTurn;resolved?:boolean;requiredDocumentIds?:string[]};
+type AnswerContext = {originalQuestion?:string;previous?:HistoryTurn;resolved?:boolean;singleSource?:boolean;requiredDocumentIds?:string[]};
 type Outcome = { answer: Answer; stage: string; attempts: number; draftClaims: number };
 
 /** A narrowly proven structured operation can be evaluated by code. All other
@@ -43,12 +43,13 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
     const original=context.originalQuestion??question;
     const calculated=groundedUnitCost(original,context.previous,evidence);
     const compared=calculated?null:groundedPriceComparison(original,evidence,context.requiredDocumentIds);
-    const deterministic=calculated??compared;
+    const priced=calculated||compared||!context.singleSource||screened.flagged?null:groundedDirectPrice(original,evidence);
+    const deterministic=calculated??compared??priced;
     if(deterministic){
         const answer=validateDraft(deterministic,evidence);
         if(answer.status==='answered'&&answer.claims.length&&checkExplicitCalculations(original,answer.claims.map(c=>c.text))){
-            trace(calculated?'answer.grounded_calculation':'answer.grounded_comparison',{claims:answer.claims.length,citations:answer.citations.length});
-            return {answer:{...answer,explanation:[calculated?'Calculated from the cited unit price and your requested quantity.':'Compared equivalent unit prices in the requested documents.',screened.flagged?screenedEvidenceNotice:''].filter(Boolean).join(' ')},stage:calculated?'deterministic_calculation':'deterministic_comparison',attempts:0,draftClaims:answer.claims.length};
+            trace(calculated?'answer.grounded_calculation':compared?'answer.grounded_comparison':'answer.grounded_price',{claims:answer.claims.length,citations:answer.citations.length});
+            return {answer:{...answer,explanation:[calculated?'Calculated from the cited unit price and your requested quantity.':compared?'Compared equivalent unit prices in the requested documents.':'Directly read from the cited unit-price record.',screened.flagged?screenedEvidenceNotice:''].filter(Boolean).join(' ')},stage:calculated?'deterministic_calculation':compared?'deterministic_comparison':'deterministic_price',attempts:0,draftClaims:answer.claims.length};
         }
     }
     let reason: DraftReason | undefined;
@@ -81,7 +82,7 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
                 reason = 'unsupported_claims';
             } else if (await traced('answer.verify', { attempt, claims: draftClaims }, () => provider.verify(draft, evidence, question))) {
                 const explanation = [answer.explanation, screened.flagged ? screenedEvidenceNotice : '', isOverviewQuestion(original) ? 'This overview is limited to the information supported by the retrieved excerpts.' : ''].filter(Boolean).join(' ');
-                return { answer: { ...answer, explanation }, stage: attempt === 1 ? 'verified' : 'verified_after_repair', attempts: attempt, draftClaims };
+                return { answer: deduplicateClaims({ ...answer, explanation }), stage: attempt === 1 ? 'verified' : 'verified_after_repair', attempts: attempt, draftClaims };
             } else {
                 reason = 'unsupported_claims';
             }
@@ -97,4 +98,21 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
         trace('answer.repair_decision', { attempt, reason });
     }
     return { answer: abstain('I found potentially relevant excerpts, but could not verify a reliable answer against them. Try a more specific question or select the relevant document.'), stage: reason ?? 'unverified', attempts: 2, draftClaims };
+}
+
+/** Remove only repeated text after successful verification. No factual content
+ * is paraphrased or removed based on a similarity guess. */
+export function deduplicateClaims(answer:Answer):Answer {
+    const seen=new Map<string,number>(),claims:Answer['claims']=[],citations:Answer['citations']=[];
+    for(const [oldIndex,claim] of answer.claims.entries()){
+        const key=claim.text.normalize('NFKC').replace(/\s+/gu,' ').trim();
+        let index=seen.get(key);
+        if(index===undefined){index=claims.length;seen.set(key,index);claims.push({text:claim.text,citationIds:[]});}
+        const target=claims[index]!;
+        for(const c of answer.citations.filter(c=>c.claimIndex===oldIndex&&claim.citationIds.includes(c.id))){
+            if(citations.some(x=>x.claimIndex===index&&x.chunkId===c.chunkId&&x.versionId===c.versionId&&x.quote===c.quote))continue;
+            target.citationIds.push(c.id);citations.push({...c,claimIndex:index});
+        }
+    }
+    return {...answer,claims,citations};
 }

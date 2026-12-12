@@ -1,3 +1,4 @@
+import { checkAiSchema } from '../../../packages/database/ai-admission.ts';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { randomUUID } from 'node:crypto';
@@ -139,10 +140,13 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
         log.error({ requestId: res.locals.requestId, errorClass: err instanceof Error ? err.name : 'unknown' }, 'Unhandled request error');
     }
     trace('api.request_failed', { requestId: res.locals.requestId, clientRequestId: res.locals.clientRequestId, status: e.status, code: e.code, retryable: e.retryable });
+    if(e.code==='AI_BUSY')res.setHeader('Retry-After','5');
+    else if(['AI_CIRCUIT_OPEN','AI_RATE_LIMITED'].includes(e.code))res.setHeader('Retry-After','30');
     res.status(e.status).type('application/problem+json').json(problem(e, res.locals.requestId ?? randomUUID()));
 });
 requireServices();
 await initStorage();
+await checkAiSchema();
 await pool.query('SELECT 1');
 const server = app.listen(config.PORT, config.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1', () => log.info({ port: config.PORT }, 'API ready'));
 server.requestTimeout = 180000;

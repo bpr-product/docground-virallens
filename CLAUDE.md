@@ -9,3 +9,7 @@
 - Test one vertical slice at a time. Record decisions and genuine failures in AI_DEVELOPMENT_LOG.md. Do not claim full production readiness without integration tests.
 
 Local document processing is the default. Prefer open-source Poppler/Tesseract; do not introduce a mandatory paid parser. Preserve page provenance, distinguish OCR from original text, and do not infer ambiguous table relationships as facts. Do not claim broad accuracy from a handful of synthetic fixtures.
+
+## Resource and cache invariants
+
+Every application/worker provider call goes through `guardedAI` inside admitted work context. Never bypass atomic quota reservation, lease expiry, cancellation or circuit fencing. Never hold a database transaction across inference. Cache lookup/write stays within authorized workspace and revision locks, with exact scope, model and active dependencies; cached responses receive fresh citation IDs. General semantic similarity is not equivalence; only the verified canonical price-intent path may share paraphrases. Do not extend retention or expose operational data without review. Preserve migration checksums; add new migrations. Before publication run `npm run typecheck`, `npm test`, static production build, and `npm run test:system:docker`. Never use live data or secrets in isolated tests. Record actual results, not assumed success.

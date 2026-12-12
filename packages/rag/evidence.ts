@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { trace } from '../core/trace.ts';
+import { unsupportedCorpusAbsence } from './input-guards.ts';
 import type { Answer, AnswerDraft, Citation } from '../core/contracts.ts';
 export type Evidence = {
     id: string;
@@ -23,9 +24,14 @@ export function screenEvidence(evidence: Evidence[]): { evidence: Evidence[]; fl
     const clean: Evidence[] = [];
     for (const item of evidence) {
         const match = modelDirective.exec(item.content);
-        if (!match) { clean.push(item); continue; }
+        // Also recognize explicit chat protocol role markers followed by an
+        // override instruction. Mere mention of a marker in documentation is
+        // not sufficient to discard the excerpt.
+        const role = /(?:<\|(?:im_start|start_header_id)\|>\s*(?:system|developer|assistant)|\[INST\]|<<SYS>>)[\s\S]{0,120}\b(?:ignore|disregard|override|reveal|you are)\b/iu.exec(item.content);
+        const detected = match&&role?(match.index<=role.index?match:role):match??role;
+        if (!detected) { clean.push(item); continue; }
         flagged++;
-        const prefix = item.content.slice(0, match.index).trimEnd();
+        const prefix = item.content.slice(0, detected.index).trimEnd();
         if (item.kind !== 'table' && prefix.trim().length >= 5) clean.push({...item, content: prefix});
     }
     if (flagged) trace('evidence.instruction_screen', { flagged, retained: clean.length, original: evidence.length });
@@ -45,6 +51,10 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
     const claims: Answer['claims'] = [];
     const citations: Citation[] = [];
     for (const [claimIndex, claim] of draft.claims.entries()) {
+        // An explicit statement in one report is a source fact, not an
+        // inference that nothing exists in the sampled library. Require the
+        // whole negative sentence verbatim for this narrow exception.
+        if (unsupportedCorpusAbsence(claim.text) && !(/^(?:this|the) (?:report|document|statement)\b/i.test(claim.text.trim()) && !/\b(?:provided|retrieved|available|all|any|current|your|uploaded|library|excerpts|passages)\b/i.test(claim.text) && claim.supports.some(s=>normalized(s.quote).includes(normalized(claim.text))))) { trace('answer.citation_rejected',{reason:'unproven_corpus_absence',claimIndex}); return abstain(); }
         if (!claim.text.trim() || claim.text.length > 2200 || !claim.supports.length || claim.supports.length > 6) { trace('answer.citation_rejected', { reason: 'invalid_claim_shape', claimIndex, textLength: claim.text.length, supportCount: claim.supports.length }); return abstain(); }
         const citationIds: string[] = [];
         for (const support of claim.supports) {

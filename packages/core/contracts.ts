@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { policy } from './policy.ts';
 export const uuid = z.string().uuid();
 export const createConversationSchema = z.object({ documentIds: z.array(uuid).max(policy.maxScope).nullable().default(null) });
-export const askSchema = z.object({ question: z.string().trim().min(1).max(policy.questionChars), requestId: uuid });
+export const askSchema = z.object({ question: z.string().trim().min(1).max(policy.questionChars).refine(value=>!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value),'Question contains unsupported control characters.'), requestId: uuid });
 export const answerSchema = z.object({ status: z.enum(['answered', 'insufficient_evidence', 'conflicting_evidence', 'clarification_required']), claims: z.array(z.object({ text: z.string(), supports: z.array(z.object({ evidenceId: z.string(), quote: z.string() })) })), explanation: z.string() });
 export type AnswerDraft = z.infer<typeof answerSchema>;
 export type Citation = {

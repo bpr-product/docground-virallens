@@ -2,9 +2,9 @@
 
 A private, evidence-first document workspace. Upload a PDF, ask questions, verify the source, replace outdated knowledge, or delete it. Built from scratch for the ViralLens Full Stack Engineer take-home assignment.
 
-**Current release:** consolidated conversational grounding, current-version reference resolution, deterministic supported arithmetic, named-document comparisons and evidence navigation. The previous deployed commit `1f2ab42` is live at [DocGround](https://docground-review.onrender.com/). This candidate has passed 130 deterministic tests and 16 native PDF/OCR tests; full dependency-aware typechecking, production build and the expanded hosted acceptance suite are mandatory release gates. See [complete-release validation](docs/release-validation.md).
+**Current release candidate:** the latest operator UI plus a shared PostgreSQL-backed AI gateway (admission, quotas, token estimates, deadlines, circuit breaker), revision-safe verified caching, concise grounded responses and resource-bounded PDF processing. See [system design and operational trade-offs](docs/system-design.md). The existing reviewer service remains at [DocGround](https://docground-review.onrender.com/). Candidate checks: 144 deterministic tests and 16 native PDF/OCR tests passed; full dependency-aware typecheck, production build, disposable PostgreSQL integration and hosted acceptance are pending release gates. Migration 004 is additive; original migrations and lockfile unchanged.
 
-**Deploy the zero-payment reviewer version:** [one-pass release guide](DEPLOY_NOW.md).
+**Deploy the zero-payment reviewer version:** [current release guide](DEPLOY_NOW.md).
 
 ## Quick start
 
@@ -15,7 +15,7 @@ Requirements: Docker Engine/Compose, a dedicated Neon PostgreSQL database with p
 3. Leave Azure Document Intelligence variables unset. Optional paid Azure Layout remains available as an explicit paired configuration, not an automatic fallback. The local Compose emulator needs no cloud storage account. Generate a local key with `node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"` and set `DOCGROUND_LOCAL_STORAGE_KEY` in the ignored `.env`. Set `BLOB_CONNECTION_STRING` only for a real private Blob account.
 4. Run `docker compose up --build`. The migration service initializes the schema and Better Auth tables before the API starts. Visit `http://localhost:3000`. The Compose configuration is loopback-only and uses a local storage emulator key provided through the ignored environment file. It is not a public deployment configuration.
 
-The dedicated development Neon project created during implementation is `docground-virallens` (ID `flat-union-27227865`, database `docground`). Retrieve its credentials from the Neon console; the repository contains no database URI or API secrets. Migrations 001–003 have been applied and their checksums verified against the source on this existing project. Migration 003 removes the fixed vector dimension while preserving existing embeddings.
+The dedicated development Neon project created during implementation is `docground-virallens` (ID `flat-union-27227865`, database `docground`). Retrieve its credentials from the Neon console; the repository contains no database URI or API secrets. Migrations 001–003 were applied to the existing project before this candidate. Migration 003 removes the fixed vector dimension while preserving existing embeddings. Migration 004 adds resource controls and cache tables; run the gated upgrade before deploying this candidate.
 
 ### Runtime roles
 
