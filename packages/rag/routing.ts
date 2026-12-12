@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { Answer, Citation, MetadataSource } from '../core/contracts.ts';
 import { needsQuestionContext } from './evidence.ts';
-export type Route = { kind: 'content' | 'guidance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string };
+export type Route = { kind: 'content' | 'guidance' | 'provenance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string };
 export type DocumentContext = { id: string; name: string; versionId: string | null; status: string };
 export type HistoryTurn = { question: string; answer: string; status?: Answer['status']; citations?: Citation[]; sources: { documentId: string; versionId: string; documentName: string }[] };
 /** Normalize only common library words; never modify filenames or content retrieval text. */
@@ -26,10 +27,63 @@ function inventoryRequest(question: string): boolean {
     return clauses.length > 0 && clauses.every(c=>libraryList.test(c)||libraryCount.test(c)||eachPages.test(c)) &&
         (clauses.length > 1 || clauses.some(c=>eachPages.test(c)));
 }
+/** Only standalone social/help messages bypass retrieval; mixed requests remain content. */
+function introductionName(question: string): string | undefined {
+    const q = question.trim();
+    if (/[?\r\n]/.test(q)) return undefined;
+    const name = q.match(/^(?:(?:hi|hello|hey)[,!]?\s+)?my name is\s+([\p{L}\p{M}][\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'’-]*){0,3})[.!]?$/iu)?.[1];
+    return name && name.length <= 80 && !/\b(?:and|but|or|what|where|when|why|how|which|please|tell|show|find|check|according|report|document|file|pdf|listed|mentioned|recorded)\b/i.test(name) ? name : undefined;
+}
+function isSessionHelp(question: string): boolean {
+    return /^(?:(?:what (?:can|could|should) (?:we|i) do|what (?:we|i) can do) (?:today|now|here|next)|how (?:can|do|should) (?:we|i) (?:get started|start)|what can i ask(?: you)?)$/i.test(libraryQuestion(question));
+}
+function isSmallTalk(question: string): boolean {
+    return /^(?:how are you(?: today)?|how is it going|nice to meet you|good to meet you|okay|ok|great|cool|got it|sure|awesome)$/i.test(libraryQuestion(question));
+}
+/** Explicit references to the assistant's prior reply, not questions about a PDF's sources. */
+const sourceNoun = '(?:documents?|files?|pdfs?|reports?|pages?|sources?)';
+const replyReference = '(?:this|that|it|these|those|them|(?:(?:this|that|the|your|previous|last) |(?:the|your) (?:previous|last) )(?:answer|information|data|details|response|numbers|measurements))';
+const sourceQuestions = [
+    new RegExp('^(?:from )?(?:which|what) ' + sourceNoun + ' (?:did |do )?you (?:get|find|read|take|extract|obtain|derive|use|cite|source)(?: (?:for )?' + replyReference + ')?(?: from)?$', 'i'),
+    new RegExp('^where (?:did |do )?you (?:get|find|read|take|extract|obtain|derive) ' + replyReference + '(?: from)?$', 'i'),
+    new RegExp('^(?:which|what) ' + sourceNoun + ' (?:was|were|is|are) ' + replyReference + ' (?:from|based on)$', 'i'),
+    /^(?:what is|what are|show me|give me|list) (?:the )?(?:sources?|citations?|documents?|files?|pages?) (?:for|of|behind|used in) (?:this|that|the|your|previous|last|the previous|the last|your previous|your last) (?:answer|response)$/i,
+    /^(?:what are|show me|give me) your sources$/i,
+];
+export function isProvenanceQuestion(question: string): boolean {
+    const q = libraryQuestion(question);
+    return sourceQuestions.some(pattern => pattern.test(q));
+}
+/** Attribution reads the saved reply, never an LLM rewrite or a new search.
+ * All original sources must still belong to the authorized current scope. */
+export function provenanceAnswer(previous: Answer | undefined, docs: DocumentContext[]): Answer {
+    const guidance = (explanation: string): Answer => ({ status:'guidance', claims:[], citations:[], explanation });
+    if (!previous || previous.status === 'invalidated') return guidance('There is no current previous answer to cite in this conversation. Ask a question about your PDFs first.');
+    if (previous.status === 'metadata') return guidance('My previous answer came from your DocGround library records, not from PDF text.');
+    if (!['answered','conflicting_evidence'].includes(previous.status) || !previous.citations.length) return guidance('My previous reply has no verified PDF citations. Ask a document question to see its sources.');
+    const groups = new Map<string, Citation[]>();
+    for (const c of previous.citations) {
+        if (!previous.claims[c.claimIndex]?.citationIds.includes(c.id) || !docs.some(d => d.id === c.documentId && d.versionId === c.versionId && ['ready','partial'].includes(d.status))) return guidance('The previous sources are no longer current or available in this conversation. Ask your document question again.');
+        const group = groups.get(c.documentId) ?? [];
+        if (!group.some(v => v.chunkId === c.chunkId && v.pageNumber === c.pageNumber && v.quote === c.quote)) group.push(c);
+        groups.set(c.documentId, group);
+    }
+    const answer: Answer = { status:'answered', claims:[], citations:[], explanation:'These are the verified PDF passages used in my previous answer. Open Answer details to inspect them.' };
+    for (const [documentId, group] of groups) {
+        const doc = docs.find(d => d.id === documentId)!;
+        const pages = [...new Set(group.map(c => c.pageNumber))].sort((a,b)=>a-b);
+        const citations = group.map(c => ({...c, id:randomUUID(), documentName:doc.name, claimIndex:answer.claims.length}));
+        answer.claims.push({text:doc.name + ' — ' + (pages.length === 1 ? 'page' : 'pages') + ' ' + pages.join(', ') + '.',citationIds:citations.map(c=>c.id)});
+        answer.citations.push(...citations);
+    }
+    return answer;
+}
 /** Route only recognizable library requests; ordinary facts in PDFs stay in RAG. */
 export function routeQuestion(question: string): Route {
     const q = question.trim().replace(/[.!?]+$/, '').replace(/\s+/g, ' ').replace(/\brealted\b/gi, 'related');
     if (isCapabilityQuestion(question) || /^(?:thanks(?: a lot| so much)?|thank you(?: so much)?|great thanks|okay thanks|ok thanks|bye|goodbye|see you)(?: please)?$/i.test(libraryQuestion(question))) return { kind: 'guidance' };
+    if (isProvenanceQuestion(question)) return { kind: 'provenance' };
+    if (introductionName(question) || isSessionHelp(question) || isSmallTalk(question)) return { kind: 'guidance' };
     if (inventoryRequest(question)) return { kind: 'metadata', field: 'inventory' };
     // Library activity is not a question about revisions described inside a PDF.
     if (/^(?:(?:any|what(?: are| is)?|show(?: me)?|list) (?:the )?(?:recent |latest |new )?(?:updates?|updated|changes?|activity) (?:on|to|in|for|of|with) (?:my |the |our |uploaded )?(?:documents?|files?|pdfs?|reports?)|(?:which|what) (?:of )?(?:my |the )?(?:documents?|files?|pdfs?|reports?) (?:have been |were |are )?(?:recently )?(?:updated|replaced)|(?:any|are there any) (?:new|updated|recently uploaded) (?:documents?|files?|pdfs?|reports?))$/i.test(libraryQuestion(question))) return { kind: 'metadata', field: 'updates' };
@@ -54,6 +108,10 @@ export function routeQuestion(question: string): Route {
     return { kind: 'content' };
 }
 export function guidanceFor(question: string): Answer {
+    const name = introductionName(question);
+    if (name) return {status:'guidance',claims:[],citations:[],explanation:'Nice to meet you, ' + name + '! I can help you explore your PDFs. Upload a document or ask me about one in your library.'};
+    if (isSessionHelp(question)) return {status:'guidance',claims:[],citations:[],explanation:'We can summarize a PDF, compare documents, find specific information, or explore what is in your library. Upload a PDF or choose an existing document to get started.'};
+    if (isSmallTalk(question)) return {status:'guidance',claims:[],citations:[],explanation:'I’m here to help. Ask me about your documents whenever you’re ready.'};
     if(/^(?:thanks|thank you|great thanks|okay thanks|ok thanks)/i.test(libraryQuestion(question)))return {status:'guidance',claims:[],citations:[],explanation:'You’re welcome. Ask me whenever you need something from your documents.'};
     if(/^(?:bye|goodbye|see you)$/i.test(libraryQuestion(question)))return {status:'guidance',claims:[],citations:[],explanation:'See you! Your documents will be here when you return.'};
     if (isCapabilityQuestion(question)) return { status:'guidance', claims:[], citations:[], explanation: 'I can answer questions about your uploaded PDFs, summarize and compare their contents, explain tables, and help you find information across your library. Ask me which files you have, how many pages they contain, or when you uploaded them. For document answers, open Answer details to verify the original evidence. I will say when the available sources do not support an answer.' };
@@ -67,7 +125,7 @@ export function clarifyDocument(): Answer {
 export function recentTurn(history: HistoryTurn[], docs: DocumentContext[]): HistoryTurn | undefined {
     for (const turn of [...history].reverse()) {
         const route = routeQuestion(turn.question);
-        if (turn.status === 'guidance' || route.kind === 'guidance' || (route.kind === 'metadata' && ['count','list','inventory','updates'].includes(route.field))) continue;
+        if (turn.status === 'guidance' || route.kind === 'guidance' || route.kind === 'provenance' || (route.kind === 'metadata' && ['count','list','inventory','updates'].includes(route.field))) continue;
         if (!turn.sources.length || (turn.status && !['answered','conflicting_evidence','metadata'].includes(turn.status))) return undefined;
         if (turn.sources.some(s => !docs.some(d => d.id === s.documentId && d.versionId === s.versionId && ['ready','partial'].includes(d.status)))) return undefined;
         return turn;
