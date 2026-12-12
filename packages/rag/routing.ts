@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import type { Answer, Citation, MetadataSource } from '../core/contracts.ts';
 import { needsQuestionContext } from './evidence.ts';
-export type Route = { kind: 'content' | 'guidance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string };
+import type { SemanticReference } from './intent.ts';
+import type { LibraryQuery } from './library-query.ts';
+export type Route = { kind: 'content' | 'guidance' | 'provenance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string } | { kind:'library_query';query:LibraryQuery };
 export type DocumentContext = { id: string; name: string; versionId: string | null; status: string };
-export type HistoryTurn = { question: string; answer: string; status?: Answer['status']; citations?: Citation[]; sources: { documentId: string; versionId: string; documentName: string }[] };
+export type HistoryTurn = { question: string; answer: string; status?: Answer['status']; contextRole?: Answer['contextRole']; citations?: Citation[]; sources: { documentId: string; versionId: string; documentName: string }[] };
 /** Normalize only common library words; never modify filenames or content retrieval text. */
 function libraryQuestion(question: string): string {
     return question.trim().toLowerCase().replace(/[?!.,;]+(?=\s|$)/g,' ').replace(/\s+/g,' ')
@@ -26,10 +29,49 @@ function inventoryRequest(question: string): boolean {
     return clauses.length > 0 && clauses.every(c=>libraryList.test(c)||libraryCount.test(c)||eachPages.test(c)) &&
         (clauses.length > 1 || clauses.some(c=>eachPages.test(c)));
 }
+/** Explicit references to the assistant's prior reply, not questions about a PDF's sources. */
+const sourceNoun = '(?:documents?|files?|pdfs?|reports?|pages?|sources?)';
+const replyReference = '(?:this|that|it|these|those|them|(?:(?:this|that|the|your|previous|last) |(?:the|your) (?:previous|last) )(?:answer|information|data|details|response|numbers|measurements))';
+const sourceQuestions = [
+    new RegExp('^(?:from )?(?:which|what) ' + sourceNoun + ' (?:did |do )?you (?:get|find|read|take|extract|obtain|derive|use|cite|source)(?: (?:for )?' + replyReference + ')?(?: from)?$', 'i'),
+    new RegExp('^where (?:did |do )?you (?:get|find|read|take|extract|obtain|derive) ' + replyReference + '(?: from)?$', 'i'),
+    new RegExp('^(?:which|what) ' + sourceNoun + ' (?:was|were|is|are) ' + replyReference + ' (?:from|based on)$', 'i'),
+    /^(?:what is|what are|show me|give me|list) (?:the )?(?:sources?|citations?|documents?|files?|pages?) (?:for|of|behind|used in) (?:this|that|the|your|previous|last|the previous|the last|your previous|your last) (?:answer|response)$/i,
+    /^(?:what are|show me|give me) your sources$/i,
+];
+export function isProvenanceQuestion(question: string): boolean {
+    const q = libraryQuestion(question);
+    return sourceQuestions.some(pattern => pattern.test(q));
+}
+/** Attribution reads the saved reply, never an LLM rewrite or a new search.
+ * All original sources must still belong to the authorized current scope. */
+export function provenanceAnswer(previous: Answer | undefined, docs: DocumentContext[]): Answer {
+    const guidance = (explanation: string): Answer => ({ status:'guidance', claims:[], citations:[], explanation });
+    if (!previous || previous.status === 'invalidated') return guidance('There is no current previous answer to cite in this conversation. Ask a question about your PDFs first.');
+    if (previous.status === 'metadata') return guidance('My previous answer came from your DocGround library records, not from PDF text.');
+    if (!['answered','conflicting_evidence'].includes(previous.status) || !previous.citations.length) return guidance('My previous reply has no verified PDF citations. Ask a document question to see its sources.');
+    const groups = new Map<string, Citation[]>();
+    for (const c of previous.citations) {
+        if (!previous.claims[c.claimIndex]?.citationIds.includes(c.id) || !docs.some(d => d.id === c.documentId && d.versionId === c.versionId && ['ready','partial'].includes(d.status))) return guidance('The previous sources are no longer current or available in this conversation. Ask your document question again.');
+        const group = groups.get(c.documentId) ?? [];
+        if (!group.some(v => v.chunkId === c.chunkId && v.pageNumber === c.pageNumber && v.quote === c.quote)) group.push(c);
+        groups.set(c.documentId, group);
+    }
+    const answer: Answer = { status:'answered', claims:[], citations:[], explanation:'These are the verified PDF passages used in my previous answer. Open Answer details to inspect them.' };
+    for (const [documentId, group] of groups) {
+        const doc = docs.find(d => d.id === documentId)!;
+        const pages = [...new Set(group.map(c => c.pageNumber))].sort((a,b)=>a-b);
+        const citations = group.map(c => ({...c, id:randomUUID(), documentName:doc.name, claimIndex:answer.claims.length}));
+        answer.claims.push({text:doc.name + ' — ' + (pages.length === 1 ? 'page' : 'pages') + ' ' + pages.join(', ') + '.',citationIds:citations.map(c=>c.id)});
+        answer.citations.push(...citations);
+    }
+    return answer;
+}
 /** Route only recognizable library requests; ordinary facts in PDFs stay in RAG. */
 export function routeQuestion(question: string): Route {
     const q = question.trim().replace(/[.!?]+$/, '').replace(/\s+/g, ' ').replace(/\brealted\b/gi, 'related');
     if (isCapabilityQuestion(question) || /^(?:thanks(?: a lot| so much)?|thank you(?: so much)?|great thanks|okay thanks|ok thanks|bye|goodbye|see you)(?: please)?$/i.test(libraryQuestion(question))) return { kind: 'guidance' };
+    if (isProvenanceQuestion(question)) return { kind: 'provenance' };
     if (inventoryRequest(question)) return { kind: 'metadata', field: 'inventory' };
     // Library activity is not a question about revisions described inside a PDF.
     if (/^(?:(?:any|what(?: are| is)?|show(?: me)?|list) (?:the )?(?:recent |latest |new )?(?:updates?|updated|changes?|activity) (?:on|to|in|for|of|with) (?:my |the |our |uploaded )?(?:documents?|files?|pdfs?|reports?)|(?:which|what) (?:of )?(?:my |the )?(?:documents?|files?|pdfs?|reports?) (?:have been |were |are )?(?:recently )?(?:updated|replaced)|(?:any|are there any) (?:new|updated|recently uploaded) (?:documents?|files?|pdfs?|reports?))$/i.test(libraryQuestion(question))) return { kind: 'metadata', field: 'updates' };
@@ -67,7 +109,8 @@ export function clarifyDocument(): Answer {
 export function recentTurn(history: HistoryTurn[], docs: DocumentContext[]): HistoryTurn | undefined {
     for (const turn of [...history].reverse()) {
         const route = routeQuestion(turn.question);
-        if (turn.status === 'guidance' || route.kind === 'guidance' || (route.kind === 'metadata' && ['count','list','inventory','updates'].includes(route.field))) continue;
+        if (turn.contextRole==='auxiliary'||turn.contextRole==='provenance'||turn.status==='guidance')continue;
+        if(!turn.contextRole&&(route.kind==='guidance'||route.kind==='provenance'||(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))))continue;
         if (!turn.sources.length || (turn.status && !['answered','conflicting_evidence','metadata'].includes(turn.status))) return undefined;
         if (turn.sources.some(s => !docs.some(d => d.id === s.documentId && d.versionId === s.versionId && ['ready','partial'].includes(d.status)))) return undefined;
         return turn;
@@ -104,14 +147,14 @@ function namedDocuments(question: string, docs: DocumentContext[]): {named: Docu
     return {named,unknown,ambiguous:new Set(named.map(d=>d.name.toLowerCase())).size!==named.length};
 }
 /** Resolve metadata using exact names, an explicit single-document scope, or prior verified sources. */
-export function resolveDocument(question: string, docs: DocumentContext[], history: HistoryTurn[], scope: string[] | null): DocumentContext | undefined {
+export function resolveDocument(question: string, docs: DocumentContext[], history: HistoryTurn[], scope: string[] | null, semanticReference?:SemanticReference): DocumentContext | undefined {
     const {named,unknown,ambiguous} = namedDocuments(question, docs);
     if (unknown || ambiguous) return undefined;
     if (named.length) return named.length === 1 ? named[0] : undefined;
     // Do not resolve an unknown explicitly supplied PDF to the previous document.
     if (/\b[^\s]+\.pdf\b/i.test(question)) return undefined;
     if (scope?.length === 1) return docs.find(d => d.id === scope[0]);
-    if (needsQuestionContext(question)) {
+    if (semanticReference ? semanticReference!=='independent' : needsQuestionContext(question)) {
         const recent = recentSources(history, docs);
         if (recent.length) return recent.length === 1 ? recent[0] : undefined;
     }
@@ -122,7 +165,7 @@ const multiDocument = /\b(?:all|every|both|other|different|another|multiple|acro
 export type ContentScope = { scope: string[] | null; clarify: boolean };
 /** Resolve on server-owned current references, not an LLM's rewritten question.
  * Unresolved singular references must not search unrelated documents. */
-export function contentScope(question: string, docs: DocumentContext[], history: HistoryTurn[], original: string[] | null): ContentScope {
+export function contentScope(question: string, docs: DocumentContext[], history: HistoryTurn[], original: string[] | null, semanticReference?:SemanticReference): ContentScope {
     const {named,unknown,ambiguous} = namedDocuments(question, docs);
     const eligible = docs.filter(d => ['ready','partial'].includes(d.status));
     // Explicit unknown names must not silently broaden or narrow the query.
@@ -136,11 +179,11 @@ export function contentScope(question: string, docs: DocumentContext[], history:
     if (named.length === 1) return {scope: [named[0]!.id], clarify: false};
     if (/\b[^\s]+\.pdf\b/i.test(question)) return {scope: original, clarify: true};
     const shortReference = /^(?:and |what about |how about )?(?:what (?:is|was|are|were) )?(?:its|their|that|this|the same)\s+[^?]{1,100}\??$/i.test(question.trim());
-    if (!documentReference.test(question) && !shortReference && !isFollowup(question)) return {scope: original, clarify: false};
+    if (semanticReference==='independent'||(!semanticReference && !documentReference.test(question) && !shortReference && !isFollowup(question))) return {scope: original, clarify: false};
     if (original?.length === 1) return {scope: original, clarify: false};
     const recent = recentSources(history, docs);
     if (recent.length === 1 && eligible.some(d => d.id === recent[0]!.id)) return {scope: [recent[0]!.id], clarify: false};
-    if (recent.length > 1 && /\b(?:them|those|these|their|both)\b/i.test(question) && !/\b(?:that|this|its|it)\b/i.test(question)) return {scope:recent.map(d=>d.id),clarify:false};
+    if (recent.length > 1 && (semanticReference==='previous_set'||(/\b(?:them|those|these|their|both)\b/i.test(question) && !/\b(?:that|this|its|it)\b/i.test(question)))) return {scope:recent.map(d=>d.id),clarify:false};
     if (recent.length === 0 && docs.length === 1 && eligible.length === 1 && !history.some(turn=>routeQuestion(turn.question).kind==='discovery')) return {scope: [eligible[0]!.id], clarify: false};
     return {scope: original, clarify: true};
 }
@@ -149,10 +192,10 @@ export function contentScope(question: string, docs: DocumentContext[], history:
 export function isFollowup(question: string): boolean {
     return documentReference.test(question) || /\b(?:its|their|that product|that item|that rate|that price|the same|of it|for it|does it|would it|did they|compare them|how about them)\b/i.test(question) || /^(?:and\b|what about\b|how about\b|how so\b|why\??$)/i.test(question.trim());
 }
-export function contextualTurn(question:string, docs:DocumentContext[], history:HistoryTurn[], scope:string[]|null): HistoryTurn|undefined {
-    if(!isFollowup(question))return undefined;
+export function contextualTurn(question:string, docs:DocumentContext[], history:HistoryTurn[], scope:string[]|null, semanticReference?:SemanticReference): HistoryTurn|undefined {
+    if(semanticReference==='independent'||(!semanticReference&&!isFollowup(question)))return undefined;
     const turn=recentTurn(history,docs);
-    if(!turn || (turn.status && turn.status!=='answered' && turn.status!=='conflicting_evidence') || routeQuestion(turn.question).kind!=='content')return undefined;
+    if(!turn || (turn.status && turn.status!=='answered' && turn.status!=='conflicting_evidence') || turn.contextRole==='discovery' || (!turn.contextRole&&routeQuestion(turn.question).kind!=='content'))return undefined;
     const names=namedDocuments(question,docs);
     if(names.unknown||names.ambiguous||names.named.some(d=>!turn.sources.some(s=>s.documentId===d.id)))return undefined;
     if(scope && turn.sources.some(s=>!scope.includes(s.documentId)))return undefined;

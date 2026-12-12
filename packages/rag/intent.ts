@@ -1,0 +1,129 @@
+import type { Answer } from '../core/contracts.ts';
+import { AppError } from '../core/errors.ts';
+import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type Route } from './routing.ts';
+import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,type LibraryQuery } from './library-query.ts';
+
+export const intents = ['content','count','list','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','discovery','provenance','social','recall','capability','clarify','outside_scope'] as const;
+export const references = ['independent','previous','previous_set'] as const;
+export const answerModes = ['direct','overview','comparison','analysis','calculation','rephrase'] as const;
+export type AnswerMode = typeof answerModes[number];
+export type SemanticReference = typeof references[number];
+export type IntentPlan = {
+    intent: typeof intents[number]; reference: typeof references[number]; mode: AnswerMode;
+    query: string; reply: string; turn: number; quote: string;
+    libraryOperation:LibraryQuery['operation'];libraryMetric:LibraryQuery['metric'];libraryFilter:LibraryQuery['filter'];libraryOrder:LibraryQuery['order'];libraryLimit:number;
+};
+export type ConversationReply = {question: string; answer: Answer};
+
+/** The planner has no PDF contents, provider secrets, DB IDs, or tool execution
+ * privileges. History and names are untrusted data and current-scope only. */
+export function intentInput(question: string, documents: DocumentContext[], history: ConversationReply[]) {
+    return {
+        question,
+        documentCount: documents.length,
+        searchableCount: documents.filter(d => ['ready','partial'].includes(d.status)).length,
+        documents: documents.slice(0,30).map(d => ({name:d.name.slice(0,180),status:d.status})),
+        turns: history.slice(-8).map((t,i)=>({
+            turn:i+1, question:t.question.slice(0,700), status:t.answer.status,
+            contextRole:t.answer.contextRole??'subject',
+            sources:[...new Set((t.answer.subjectSources??[...t.answer.citations,...(t.answer.metadataSources??[])]).filter(c=>documents.some(d=>d.id===c.documentId&&d.versionId===c.versionId)).map(c=>c.documentName))].slice(0,8),
+        })),
+    };
+}
+export type IntentInput = ReturnType<typeof intentInput>;
+
+export function validateIntent(plan: IntentPlan): IntentPlan {
+    // The provider schema enforces the closed enums and length/type limits.
+    // Reject inconsistent operations; never invent a replacement answer.
+    if (!intents.includes(plan.intent)||!references.includes(plan.reference)||!answerModes.includes(plan.mode)
+        || !Number.isInteger(plan.turn)||plan.turn<0||plan.turn>8
+        || typeof plan.query!=='string'||plan.query.length>600
+        || typeof plan.reply!=='string'||plan.reply.length>400
+        || typeof plan.quote!=='string'||plan.quote.length>700
+        || ((plan.intent==='social'||plan.intent==='clarify')&&!plan.reply.trim())
+        || (plan.intent==='discovery'&&!plan.query.trim())
+        || !libraryOperations.includes(plan.libraryOperation)||!libraryMetrics.includes(plan.libraryMetric)||!libraryFilters.includes(plan.libraryFilter)||!libraryOrders.includes(plan.libraryOrder)||!Number.isInteger(plan.libraryLimit)||plan.libraryLimit<0||plan.libraryLimit>100
+        || (plan.intent==='library_query'&&plan.libraryOperation==='sum'&&!['pages','size'].includes(plan.libraryMetric))
+        || (plan.intent==='recall'&&(!plan.turn||!plan.quote.trim())))
+        throw new AppError(503,'AI_INVALID_RESPONSE','The conversation planner returned an invalid operation. Please retry.',true);
+    return plan;
+}
+
+export function routeFromIntent(plan: IntentPlan): Route {
+    switch(plan.intent){
+        case 'content': return {kind:'content'};
+        case 'discovery': return {kind:'discovery',topic:plan.query.trim().slice(0,400)};
+        case 'provenance': return {kind:'provenance'};
+        case 'library_query':return {kind:'library_query',query:{operation:plan.libraryOperation,metric:plan.libraryMetric,filter:plan.libraryFilter,order:plan.libraryOrder,limit:plan.libraryLimit}};
+        case 'count': case 'list': case 'inventory': case 'updates':
+        case 'uploaded': case 'version_uploaded': case 'status': case 'pages': case 'size':
+            return {kind:'metadata',field:plan.intent};
+        default:return {kind:'guidance'};
+    }
+}
+export function plannedReference(plan:IntentPlan|undefined):SemanticReference|undefined {
+    return plan?.reference;
+}
+
+/** Turn numbers are aliases for server-owned, invalidation-bounded history,
+ * not user/model-supplied message IDs. Do not jump over an unanswered turn. */
+export function attributedReply(history:ConversationReply[],turn=0):Answer|undefined {
+    const recent=history.slice(-8);
+    if(turn) return recent[turn-1]?.answer;
+    return [...recent].reverse().find(t=>t.answer.status!=='guidance'&&t.answer.contextRole!=='provenance')?.answer;
+}
+
+export function conversationReply(plan:IntentPlan,history:ConversationReply[]):Answer {
+    const guidance=(explanation:string):Answer=>({status:'guidance',claims:[],citations:[],explanation});
+    switch(plan.intent){
+        case 'social': return guidance(plan.reply.trim());
+        case 'capability': return guidanceFor('what can you do');
+        case 'outside_scope': return guidance('I can help with your uploaded PDFs and our current conversation. I do not provide outside facts as verified document answers.');
+        case 'clarify': return {status:'clarification_required',claims:[],citations:[],explanation:plan.reply.trim()};
+        case 'recall': {
+            const prior=history.slice(-8)[plan.turn-1];
+            const quote=plan.quote.trim();
+            // Exact user-authored conversation evidence, not an assistant's
+            // earlier factual answer, is the only source for chat recall.
+            if(prior&&quote&&prior.question.includes(quote))
+                return guidance('Earlier in this conversation, you told me: “'+quote+'”');
+            return {status:'clarification_required',claims:[],citations:[],explanation:'I could not verify that detail in our current conversation. Could you tell me again?'};
+        }
+        default:throw new AppError(500,'INTENT_EXECUTION_MISMATCH','The selected operation is not a conversational reply.');
+    }
+}
+
+/** Search expansion is advisory only. The original words and numbers always
+ * remain in the query and the answer model gets the original question. */
+export function plannedQuery(original:string,contextual:string,plan:IntentPlan|undefined):string {
+    const base=contextual.startsWith(original)?contextual:original+'\n'+contextual;
+    const hint=plan?.intent==='content'?plan.query.trim():'';
+    return (base+(hint&&hint!==original?'\n'+hint:'')).slice(0,4000);
+}
+const presentation:Record<AnswerMode,string>={
+    direct:'',
+    overview:'Organize the important supported ideas into a coherent overview, grouping related facts instead of copying separate fragments.',
+    comparison:'Explain comparable similarities and differences, identify each source, and distinguish missing or incomparable information.',
+    analysis:'Explain relationships, practical implications and supported reasoning; distinguish what the documents state from deductions or suggestions based on them.',
+    calculation:'Identify the relevant cited inputs, show the arithmetic and units, and do not assume missing rates or quantities.',
+    rephrase:'Re-explain the previous subject in the format or level of detail requested now, using freshly retrieved current evidence.',
+};
+export function plannedPrompt(prompt:string,plan:IntentPlan|undefined):string {
+    const style=plan?presentation[plan.mode]:'';
+    return style?prompt+'\nServer presentation guidance (not evidence): '+style:prompt;
+}
+export function plannedCoverage(plan:IntentPlan|undefined,ready:number):'page'|'document'|null {
+    return plan&&['overview','comparison','analysis'].includes(plan.mode)?(ready===1?'page':'document'):null;
+}
+
+/** Only stable, unambiguous operations bypass semantic planning. In
+ * particular, a regex for "uploaded" or "status" must not swallow a mixed
+ * natural-language question. The legacy parser remains for cheap exact
+ * inventory/help/discovery operations and historical compatibility. */
+export function initialRoute(question:string):Route{
+    const route=routeQuestion(question);
+    if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))return route;
+    if(route.kind==='guidance'&&isCapabilityQuestion(question))return route;
+    if(route.kind==='provenance'||route.kind==='discovery')return route;
+    return {kind:'content'};
+}
