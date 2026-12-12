@@ -40,6 +40,12 @@ try{
             assert.match(result.answer.claims.map(c=>c.text).join(' '),/synthetic-handbook\.pdf/);
             assert.deepEqual(new Set(result.answer.metadataSources.map(s=>s.documentId)),new Set([bv.documentId,distractor.documentId]));
         }
+        const compound=await ask(b,all,'Which file is largest by size, and which has the most pages?','semantic_compound_catalog');
+        assert.equal(compound.answer.status,'metadata');assert.equal(compound.answer.citations.length,0);
+        const fields=new Set(compound.answer.metadataSources.map(s=>s.field));
+        assert.ok(fields.has('File size (bytes)')&&fields.has('Page count'));
+        const comparison=compound.answer.claims.map(c=>c.text).join(' ');assert.match(comparison,/file size|bytes/i);assert.match(comparison,/page count|pages/i);assert.match(comparison,/highest|largest|most/i);
+        pass('compound_catalog_coverage');
         const topic=await ask(b,all,'Which files discuss roofing?','semantic_content_selection');
         assert.equal(topic.answer.status,'answered');assert.ok(topic.answer.citations.length&&topic.answer.citations.every(c=>c.versionId===bv.versionId));
         pass('inventory_content_boundary');

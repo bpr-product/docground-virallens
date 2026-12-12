@@ -12,7 +12,7 @@ import { retrieve, retrieveDiscovery } from './retrieval.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn, Route } from './routing.ts';
 import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute, referenceHistory } from './intent.ts';
-import { queryLibrary } from './library-query.ts';
+import { queryLibraryBatch } from './library-query.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
 import { InFlightAnswers } from './in-flight.ts';
@@ -246,7 +246,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             }else{
                 const selection=contentScope(question,rows,chosenHistory.turns,start.scope,reference,referenceOptions);
                 const selectedRows=rows.filter(r=>selection.scope===null||selection.scope.includes(r.id));
-                answer=selection.clarify?clarifyDocument():queryLibrary(route.query,selectedRows);
+                answer=selection.clarify?clarifyDocument():queryLibraryBatch([route.query,...(route.additionalQueries??[])],selectedRows);
             }
             // Metadata is a point-in-time record. Unlike PDF citations, it can describe a failed upload.
             // Every returned record is tied to a current, accepted version, so existing deletion and

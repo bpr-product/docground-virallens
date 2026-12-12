@@ -2,13 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,resolveDocument,metadataAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
 import {answerFromEvidence,reviewedSubset} from '../packages/rag/answering.ts';
-import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,type IntentPlan} from '../packages/rag/intent.ts';
+import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,validateCatalogCoverage,type IntentPlan} from '../packages/rag/intent.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
 import {AppError} from '../packages/core/errors.ts';
 import {formatLibraryText,claimMarkers} from '../apps/web/lib/answer-details.ts';
-import {queryLibrary} from '../packages/rag/library-query.ts';
+import {queryLibrary,queryLibraryBatch,decodeAdditionalLibraryQueries} from '../packages/rag/library-query.ts';
 import type {LibraryRow} from '../packages/rag/routing.ts';
 import type {Answer,AnswerDraft,Citation} from '../packages/core/contracts.ts';
 const docs:DocumentContext[]=[{id:'catalog',name:'RidgeLine_FieldOps_v1.pdf',versionId:'v3',status:'ready'},{id:'policy',name:'employee policy.pdf',versionId:'v1',status:'ready'},{id:'roof',name:'Roof.pdf',versionId:'v2',status:'partial'}];
@@ -324,4 +324,39 @@ test('catalog reference resolution uses accepted records even when a file is not
     assert.deepEqual(contentScope('Summarize both documents',docs,[subset],null,'previous_set'),{scope:['catalog','roof'],clarify:false});
     const upload=metadataAnswer('uploaded',[failed],failed.id);
     assert.equal(upload.status,'metadata');assert.equal(upload.citations.length,0);assert.equal(upload.metadataSources?.[0]?.field,'First upload accepted (UTC)');
+});
+
+test('catalog composition preserves every operation, independently reviewed coverage, ties and unknowns',()=>{
+    const rows:LibraryRow[]=[
+        {...docs[0]!,pageCount:5,byteSize:'9000',versionNumber:1,firstUploadedAt:null,versionUploadedAt:null},
+        {...docs[1]!,pageCount:11,byteSize:'4000',versionNumber:1,firstUploadedAt:null,versionUploadedAt:null},
+        {...docs[2]!,pageCount:11,byteSize:'3000',versionNumber:2,firstUploadedAt:null,versionUploadedAt:null},
+        {id:'failed',name:'Unknown.pdf',versionId:'vf',status:'failed',pageCount:null,byteSize:'2000',versionNumber:1,firstUploadedAt:null,versionUploadedAt:null},
+    ];
+    const plan=validateIntent(semanticPlan({intent:'library_query',libraryOperation:'max',libraryMetric:'size',libraryExtra:'max:pages:all:desc:0'}));
+    assert.throws(()=>validateCatalogCoverage(semanticPlan({intent:'inventory'}),'max:size,max:pages'),/omits requested/);
+    assert.throws(()=>validateCatalogCoverage({...plan,libraryExtra:''},'max:size,max:pages'),/max:pages/);
+    assert.doesNotThrow(()=>validateCatalogCoverage(plan,'max:size,max:pages'));
+    assert.throws(()=>validateCatalogCoverage(plan,''),/Independently identify/);
+    const route=routeFromIntent(plan);
+    if(route.kind!=='library_query')throw Error('Expected catalog query');
+    const answer=queryLibraryBatch([route.query,...(route.additionalQueries??[])],rows,new Date('2026-12-12T00:00:00Z'));
+    assert.equal(answer.status,'metadata');assert.equal(answer.citations.length,0);
+    const text=answer.claims.map(c=>c.text).join(' ');
+    assert.match(text,/9000/);assert.match(text,/11 pages/);
+    assert.match(text,/overall extremum is not established/);
+    assert.deepEqual(new Set(answer.subjectSources?.map(s=>s.documentId)),new Set(['catalog','policy','roof']));
+    assert.equal(answer.metadataSources?.filter(s=>s.field==='File size (bytes)').length,4);
+    assert.equal(answer.metadataSources?.filter(s=>s.field==='Page count').length,4);
+    assert.equal(answer.metadataSources?.filter(s=>s.field==='Processing status').length,4);
+    const separate=queryLibraryBatch([{operation:'count',metric:'name',filter:'failed',order:'asc',limit:0},{operation:'sum',metric:'pages',filter:'searchable',order:'asc',limit:0},{operation:'min',metric:'size',filter:'ready',order:'asc',limit:0}],rows);
+    const t=separate.claims.map(c=>c.text).join(' ');assert.match(t,/1 failed document/);assert.match(t,/27 pages/);assert.match(t,/4000 bytes/);
+    assert.doesNotThrow(()=>validateCatalogCoverage(semanticPlan({intent:'inventory'}),'list:name,list:pages,count:name'));
+    assert.doesNotThrow(()=>validateCatalogCoverage(semanticPlan({intent:'uploaded'}),'list:uploaded'));
+    for(const invalid of ['max:pages','sum:name:all:asc:0','max:size:all:asc:101','max:size:all:asc:0;max:pages:all:asc:0;min:size:all:asc:0','max:size:all:desc:0;']){
+        assert.throws(()=>decodeAdditionalLibraryQueries(invalid),/Invalid additional catalog/);
+    }
+    assert.throws(()=>validateIntent({...plan,libraryExtra:'max:size:all:asc:0'}),/Duplicate catalog/);
+    assert.throws(()=>validateIntent({...plan,intent:'content'}),/metadata-only/);
+    assert.throws(()=>validateIntent({...plan,quote:'roofing'}),/metadata-only/);
 });
