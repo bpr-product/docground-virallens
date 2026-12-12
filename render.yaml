@@ -20,6 +20,8 @@ services:
         sync: false
       - key: CLOUDFLARE_API_TOKEN
         sync: false
+      # Optional: set GROQ_API_KEY and GROQ_FREE_ZDR_CONFIRMED=1 manually
+      # only after confirming the organization's Free plan and Zero Data Retention.
       - key: STORAGE_PROVIDER
         value: supabase
       - key: SUPABASE_URL
