@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, Files, LogOut, Menu, MessageSquare, Plus, X, Trash2, LoaderCircle } from 'lucide-react';
+import { ChevronDown, Files, LogOut, Menu, MessageSquare, Plus, X, Trash2, LoaderCircle, Monitor, Sun, Moon } from 'lucide-react';
 import { Brand } from './brand';
 import { Documents } from './documents';
 import { ChatView } from './chat';
@@ -10,6 +10,8 @@ import type { Selection } from './source-panel';
 import { api, ApiError, messageOf } from '../lib/api';
 import type { Session, DocumentItem, Conversation, Chat, Message } from '../lib/api';
 import { useDismiss } from '../lib/use-dismiss';
+import { useTheme } from '../lib/theme';
+import { groupByDay } from '../lib/conversation-groups';
 import { blockingQueryError, savedMessage, settleChatRequest,chatErrorDetails } from '../lib/chat-request';
 import { previewVersion } from '../lib/document-health';
 import type { RequestProgress,ChatAttempt, ChatPhase } from '../lib/chat-request';
@@ -22,7 +24,7 @@ export function Workspace({ session, onSignOut }: {
     const workspaceId = session.workspace.id;
     const [view, setView] = useState<'chat' | 'documents'>('chat'), [chatId, setChatId] = useState<string | null>(null), [scope, setScope] = useState<string[] | null>(null), [selection, setSelection] = useState<Selection | null>(null), [mobile, setMobile] = useState(false), [account, setAccount] = useState(false), [error, setError] = useState(''), [busy, setBusy] = useState(false), [phase, setPhase] = useState<ChatPhase>('answering'), [pending, setPending] = useState<ChatAttempt | null>(null);
     const [historyEpoch, setHistoryEpoch] = useState(0);
-    const [errorRetry,setErrorRetry]=useState(true),[errorReference,setErrorReference]=useState<string|undefined>();
+    const [errorRetry,setErrorRetry]=useState(true),[errorReference,setErrorReference]=useState<string|undefined>(),[errorCapacity,setErrorCapacity]=useState(false);
     const revision = session.workspace.revision;
     const generation = useRef(0);
     const activeRequest = useRef<AbortController | null>(null);
@@ -97,7 +99,7 @@ export function Workspace({ session, onSignOut }: {
         activeRequest.current = controller;
         setBusy(true);
         setPhase('answering');
-        setError('');setErrorRetry(true);setErrorReference(undefined);
+        setError('');setErrorRetry(true);setErrorReference(undefined);setErrorCapacity(false);
         const current = generation.current;
         const isCurrent = () => generation.current === current;
         let attempt = retry ?? { question, requestId: crypto.randomUUID(), conversationId: chatId ?? undefined };
@@ -132,7 +134,7 @@ export function Workspace({ session, onSignOut }: {
         }
         catch (e) {
             if (isCurrent()) {
-                const info=chatErrorDetails(e);setError(info.message);setErrorRetry(info.retry);setErrorReference(info.reference);
+                const info=chatErrorDetails(e);setError(info.message);setErrorRetry(info.retry);setErrorReference(info.reference);setErrorCapacity(info.capacity===true);
                 if (e instanceof ApiError && e.status === 404) {
                     setPending(null);
                     setChatId(null);
@@ -168,6 +170,8 @@ export function Workspace({ session, onSignOut }: {
     const pendingQuestion = pending && !pendingSaved ? pending.question : '';
     const visibleError = busy || pendingSaved ? '' : error || (historyError ? messageOf(historyError) : '');
     const accountRef = useDismiss<HTMLDivElement>(account, () => setAccount(false));
+    const {theme,setTheme}=useTheme();
+    const firstName=(session.user.name??'').trim().split(/\s+/)[0]??'';
     const side = <>
         <Brand />
         <button className="new-chat" onClick={() => resetChat()}><Plus size={16}/> New conversation</button>
@@ -176,16 +180,15 @@ export function Workspace({ session, onSignOut }: {
             <button className={`nav-item ${view === 'chat' && !chatId ? 'selected' : ''}`} aria-current={view === 'chat' && !chatId ? 'page' : undefined} onClick={() => { setView('chat'); setMobile(false); }}><MessageSquare size={17}/> Conversations</button>
         </nav>
         <div className="recent" aria-label="Recent conversations">
-            <span className="nav-label">Recent</span>
             {conversations.length === 0
                 ? chats.isPending ? <div className="skeleton-list" aria-label="Loading conversations">{[72, 54, 64].map(w => <span key={w} className="skeleton" style={{ width: `${w}%` }}/>)}</div> : <p className="nav-empty">{chats.error ? 'Could not load conversations.' : 'Your conversations will appear here.'}</p>
-                : conversations.map(c => <div key={c.id} className={`recent-row ${c.id === chatId && view === 'chat' ? 'selected' : ''}`}><button className="recent-title" title={c.title} aria-current={c.id === chatId && view === 'chat' ? 'page' : undefined} onClick={() => openChat(c)}><span>{c.title}</span></button><button className="recent-delete" aria-label={`Delete ${c.title}`} onClick={() => void removeChat(c.id)}><Trash2 size={14}/></button></div>)}
+                : groupByDay(conversations).map(([label,items])=><div key={label} className="recent-group"><span className="nav-label">{label}</span>{items.map(c => <div key={c.id} className={`recent-row ${c.id === chatId && view === 'chat' ? 'selected' : ''}`}><button className="recent-title" title={c.title} aria-current={c.id === chatId && view === 'chat' ? 'page' : undefined} onClick={() => openChat(c)}><span>{c.title}</span></button><button className="recent-delete" aria-label={`Delete ${c.title}`} onClick={() => void removeChat(c.id)}><Trash2 size={14}/></button></div>)}</div>)}
         </div>
         <div className="sidebar-footer" ref={accountRef}>
-            {account && <div className="account-menu" role="menu"><span>{session.user.email}</span><button className="menu-item" role="menuitem" onClick={() => void logout()}><LogOut size={15}/> Sign out</button></div>}
+            {account && <div className="account-menu" role="menu"><span>{session.user.email}</span><div className="theme-row"><span id="theme-label">Appearance</span><div className="theme-switch" role="group" aria-labelledby="theme-label">{([['system', Monitor, 'Match system'], ['light', Sun, 'Light'], ['dark', Moon, 'Dark']] as const).map(([value, Icon, label]) => <button key={value} type="button" role="menuitemradio" aria-checked={theme === value} aria-label={label} title={label} onClick={() => setTheme(value)}><Icon size={14}/></button>)}</div></div><button className="menu-item" role="menuitem" onClick={() => void logout()}><LogOut size={15}/> Sign out</button></div>}
             <button className="account" aria-expanded={account} aria-haspopup="menu" onClick={() => setAccount(!account)}><span className="avatar">{(session.user.name || session.user.email).slice(0, 2).toUpperCase()}</span><span className="account-info"><strong>{session.user.name || 'My account'}</strong><small>Private workspace</small></span><ChevronDown size={14}/></button>
         </div>
     </>;
 
-    return <main className="app-shell"><header className="mobile-top"><button className="icon-btn" aria-label="Open menu" onClick={() => setMobile(!mobile)}>{mobile ? <X size={22}/> : <Menu size={22}/>}</button><Brand /><button className="icon-btn" aria-label="New conversation" onClick={() => resetChat()}><Plus size={22}/></button></header>{mobile && <div className="sidebar-overlay" onClick={() => setMobile(false)}/>}<aside className={`sidebar ${mobile ? 'mobile-open' : ''}`}>{side}</aside><div className="main-content">{blockingError ? <div className="notice error top-notice" role="alert">{messageOf(blockingError)} <button className="text-link" onClick={() => void refresh()}>Retry</button></div> : null}{view === 'documents' ? <Documents loading={docs.isPending} docs={documents} session={session} refresh={refresh} onChat={ids => resetChat(ids)} onPreview={document => setSelection({ type: 'document', document })} onChange={changed}/> : chatId && !chat.data && !busy ? <section className="loading"><p>{chat.error ? messageOf(chat.error) : <><LoaderCircle className="spin" size={18}/> Loading conversation…</>}</p>{chat.error && <button className="secondary" onClick={() => void chat.refetch()}>Retry</button>}</section> : <ChatView key={chatId ?? 'new'} chat={chat.data} docs={documents} scope={scope} setScope={setScope} onAsk={q => void ask(q)} onLibrary={() => {setView('documents');setSelection(null);}} onSource={(m,citationId) => setSelection({type:'answer',messageId:m.id,citationId})} busy={busy} phase={phase} progress={progress.isError?null:progress.data?.stage??null} pending={pendingQuestion} error={visibleError} errorRetry={errorRetry} errorReference={errorReference} onRetry={() => pending && void ask(pending.question, pending)}/>}</div>{selection && (selection.type==='document'||selectedMessage) && <SourcePanel workspaceId={workspaceId} key={selection.type === 'answer' ? `${selection.messageId}:${selection.citationId??'all'}` : selection.document.id} selection={selection} message={selectedMessage} onClose={() => setSelection(null)}/>}</main>;
+    return <main className="app-shell"><header className="mobile-top"><button className="icon-btn" aria-label="Open menu" onClick={() => setMobile(!mobile)}>{mobile ? <X size={22}/> : <Menu size={22}/>}</button><Brand /><button className="icon-btn" aria-label="New conversation" onClick={() => resetChat()}><Plus size={22}/></button></header>{mobile && <div className="sidebar-overlay" onClick={() => setMobile(false)}/>}<aside className={`sidebar ${mobile ? 'mobile-open' : ''}`}>{side}</aside><div className="main-content">{blockingError ? <div className="notice error top-notice" role="alert">{messageOf(blockingError)} <button className="text-link" onClick={() => void refresh()}>Retry</button></div> : null}{view === 'documents' ? <Documents loading={docs.isPending} docs={documents} session={session} refresh={refresh} onChat={ids => resetChat(ids)} onPreview={document => setSelection({ type: 'document', document })} onChange={changed}/> : chatId && !chat.data && !busy ? <section className="loading"><p>{chat.error ? messageOf(chat.error) : <><LoaderCircle className="spin" size={18}/> Loading conversation…</>}</p>{chat.error && <button className="secondary" onClick={() => void chat.refetch()}>Retry</button>}</section> : <ChatView key={chatId ?? 'new'} name={firstName} chat={chat.data} docs={documents} scope={scope} setScope={setScope} onAsk={q => void ask(q)} onLibrary={() => {setView('documents');setSelection(null);}} onSource={(m,citationId) => setSelection({type:'answer',messageId:m.id,citationId})} busy={busy} phase={phase} progress={progress.isError?null:progress.data?.stage??null} pending={pendingQuestion} error={visibleError} errorRetry={errorRetry} errorReference={pendingQuestion?errorReference:undefined} errorCapacity={!!pendingQuestion&&errorCapacity} onRetry={() => pending && void ask(pending.question, pending)}/>}</div>{selection && (selection.type==='document'||selectedMessage) && <SourcePanel workspaceId={workspaceId} key={selection.type === 'answer' ? `${selection.messageId}:${selection.citationId??'all'}` : selection.document.id} selection={selection} message={selectedMessage} onClose={() => setSelection(null)}/>}</main>;
 }
