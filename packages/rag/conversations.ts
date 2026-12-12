@@ -9,7 +9,7 @@ import { abstain, coverageMode, screenEvidence } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
-import { routeQuestion, guidanceFor, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
+import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn } from './routing.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
@@ -69,7 +69,7 @@ export function ask(userId: string, id: string, question: string, requestId: str
         // consume AI admission slots. Existing request-ID recovery is checked
         // before admission, including when a different process saved the answer.
         const route=routeQuestion(question);
-        if(isGreeting(question)||isApplicationOverride(question)||route.kind==='metadata'||route.kind==='guidance')return answerQuestion(userId,id,question,requestId);
+        if(isGreeting(question)||isApplicationOverride(question)||route.kind==='metadata'||route.kind==='guidance'||route.kind==='provenance')return answerQuestion(userId,id,question,requestId);
         const preflight=await forUser(userId,async(tx,ws)=>{await conversation(tx,id);return {ws,existing:await prior(tx,id,requestId,question)};});
         if(preflight.existing)return preflight.existing;
         return withChatAdmission(preflight.ws,()=>answerQuestion(userId,id,question,requestId));
@@ -92,6 +92,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const recent = (await tx.query<{question: string; answer: Answer}>(`SELECT question,answer FROM docground.messages WHERE conversation_id=$1 ORDER BY created_at DESC,id DESC LIMIT 8`, [id])).rows.reverse();
         const history: HistoryTurn[] = currentHistory(recent).filter(r => !isGreeting(r.question)).map(r => ({ question: r.question.slice(0, 1000), status:r.answer.status, citations:r.answer.citations.slice(0,12), answer: r.answer.claims.map(claim => claim.text).join(' ').slice(0, 1200), sources: [...r.answer.citations, ...(r.answer.metadataSources ?? [])].filter(source => docs.some(d => d.id === source.documentId)).map(({ documentId, versionId, documentName }) => ({ documentId, versionId, documentName })).filter((source,i,all) => all.findIndex(x => x.documentId === source.documentId && x.versionId === source.versionId) === i).slice(0, 20) }));
         const documentContext = docs.map(d => ({ id: d.id, name: d.name, status: d.status, versionId: d.active_version_id }));
+        const provenance = route.kind === 'provenance' ? provenanceAnswer(currentHistory(recent).at(-1)?.answer, documentContext) : undefined;
         const resolution = route.kind === 'content' ? contentScope(question, documentContext, history, c.documentIds) : {scope: c.documentIds, clarify: false};
         const effectiveScope = resolution.scope;
         const turn = route.kind==='content'&&!resolution.clarify ? contextualTurn(question,documentContext,history,effectiveScope) : undefined;
@@ -100,7 +101,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             throw new AppError(409, 'REINDEX_REQUIRED', 'A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
         if (!resolution.clarify && (route.kind === 'content' || route.kind === 'discovery') && selected.some(d => d.active_version_id && !['ready', 'partial'].includes(d.status)))
             throw conflict('A document in this conversation is being updated or needs attention. Wait for it to finish, or start a chat with other documents.');
-        return { existing: null, workspaceId:ws, selected, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, turn, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id), unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
+        return { existing: null, workspaceId:ws, selected, provenance, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, turn, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id), unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
     });
     trace('ask.scope', { conversationId: id, revision: start.revision, selectedDocumentIds: start.scope, effectiveDocumentIds: start.effectiveScope, clarificationRequired: start.clarify, ready: start.ready, partialCount: start.partialCount, unavailableCount: start.unavailableCount, historyCount: start.history.length });
     if (start.existing) return start.existing;
@@ -113,6 +114,11 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     if(override)answer=guardedGuidance();
     else if (isGreeting(question)) answer = greeting();
     else if (route.kind === 'guidance') answer = guidanceFor(question);
+    else if (route.kind === 'provenance') {
+        answer = start.provenance ?? provenanceAnswer(undefined, []);
+        dependencies = [...new Set(answer.citations.map(c => c.versionId))];
+        trace('provenance.completed', { status:answer.status, citations:answer.citations.length, dependencies:dependencies.length });
+    }
     // Metadata is read and saved atomically below. No embedding or LLM is needed.
     else if (route.kind === 'metadata') { /* handled in commit */ }
     else if (start.clarify) answer = clarifyDocument();
