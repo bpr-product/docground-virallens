@@ -144,7 +144,9 @@ export function selectDiscoveryEvidence<T extends Omit<Evidence,'id'>>(rows: T[]
     for (let i=0; i<Math.max(0,...groups.map(g=>g.length)); i++) {
         for (const group of groups) if (group[i]) ordered.push(group[i]!);
     }
-    return selectEvidence(ordered.map(row=>({...row,content:row.content.slice(0,1000)})),budget);
+    // Preserve entire contiguous chunks; relevant measurements can be near the
+    // end of a passage or table row. The shared character/token budgets still apply.
+    return selectEvidence(ordered,budget);
 }
 
 /** A broad/compare request needs coverage of several sources or pages, not just
