@@ -61,6 +61,7 @@ export function queryLibrary(query:LibraryQuery,rows:LibraryRow[],now=new Date()
     const known=matched.filter(r=>metric(r,query.metric)!==null);
     const unknown=matched.length-known.length;
     const claims:Answer['claims']=[];
+    let subjects:LibraryRow[]=[];
     const add=(text:string)=>claims.push({text,citationIds:[]});
     // Include every considered record as a dependency, even non-matches,
     // so replacement/deletion invalidation remains conservative.
@@ -86,6 +87,7 @@ export function queryLibrary(query:LibraryQuery,rows:LibraryRow[],now=new Date()
             const sorted=[...known].sort((a,b)=>(query.operation==='max'?-1:1)*cmp(metric(a,query.metric),metric(b,query.metric))||a.name.localeCompare(b.name));
             const extreme=metric(sorted[0]!,query.metric);
             const tied=sorted.filter(r=>cmp(metric(r,query.metric),extreme)===0);
+            subjects=tied;
             add((query.operation==='max'?'Highest/latest':'Lowest/earliest')+' '+label[query.metric].toLowerCase()+(unknown?' among recorded values':'')+': '+printable(extreme,query.metric)+'.');
             tied.forEach(r=>add(rowText(r,query.metric)));
             if(unknown)add(unknown+' matching document'+(unknown===1?' has':'s have')+' no recorded value; the overall extremum is not established.');
@@ -97,8 +99,9 @@ export function queryLibrary(query:LibraryQuery,rows:LibraryRow[],now=new Date()
             return x===null||y===null?cmp(x,y)||a.name.localeCompare(b.name):(query.order==='desc'?-1:1)*cmp(x,y)||a.name.localeCompare(b.name);
         });
         const selected=query.limit>0?sorted.slice(0,query.limit):sorted;
+        subjects=selected;
         add(matched.length+' '+filterLabel[query.filter]+' document'+(matched.length===1?'':'s')+' in this scope'+(selected.length<matched.length?'; showing '+selected.length:'')+'.');
         selected.forEach(r=>add(rowText(r,query.metric)));
     }
-    return base;
+    return {...base,contextRole:subjects.length?'discovery':'auxiliary',subjectSources:subjects.map(r=>({documentId:r.id,versionId:r.versionId!,documentName:r.name}))};
 }
