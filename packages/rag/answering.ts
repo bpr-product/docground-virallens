@@ -1,11 +1,11 @@
 import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { trace, traceContent, traced } from '../core/trace.ts';
-import { abstain, validateDraft, type Evidence } from './evidence.ts';
+import { abstain, validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { checkExplicitCalculations } from './calculations.ts';
 
 /** Only fixed, non-factual greetings bypass document retrieval. */
 export function isGreeting(question: string): boolean {
-    return /^(?:hi|hello|hey|good morning|good afternoon|good evening)[!.?\s]*$/i.test(question.trim());
+    return /^(?:h+i+|h+e+l+o+|h+e+y+|good morning|good afternoon|good evening)(?: there)?[!.?\s]*$/i.test(question.trim());
 }
 export function greeting(): Answer {
     return { status: 'guidance', claims: [], citations: [], explanation: 'Hi! I can summarize your documents, explain concepts, and answer questions with source citations. What would you like to know?' };
@@ -13,6 +13,13 @@ export function greeting(): Answer {
 /** Broad requests can be answered with the supported subset, not invented coverage. */
 export function isOverviewQuestion(question: string): boolean {
     return /\b(?:summari[sz]e|summary|overview|archi?tecture|architectural|explain|describe|key points|main points|what .{0,100} about)\b/i.test(question);
+}
+/** Only short, direct single-fact requests qualify for the flat repair schema.
+ * Multi-source comparisons, summaries and calculations keep their full schema. */
+export function isSingleFactQuestion(question: string): boolean {
+    return question.length <= 240 && !question.includes('\n') && !isOverviewQuestion(question) &&
+        /^(?:what (?:is|was|are|were)|how (?:many|much)|when (?:is|was|did|does)|which)\b/i.test(question.trim()) &&
+        !/\b(?:and|or|compare|comparison|versus|vs|difference|calculate|total cost|sum|multiply|each|all|both|across|between)\b/i.test(question);
 }
 export type DraftReason = 'missing_evidence' | 'invalid_citations' | 'unsupported_claims';
 type AnsweringProvider = {
@@ -22,7 +29,10 @@ type AnsweringProvider = {
 type Outcome = { answer: Answer; stage: string; attempts: number; draftClaims: number };
 
 /** At most one repair. Every published factual claim must pass both checks. */
-export async function answerFromEvidence(question: string, evidence: Evidence[], provider: AnsweringProvider): Promise<Outcome> {
+export async function answerFromEvidence(question: string, retrieved: Evidence[], provider: AnsweringProvider): Promise<Outcome> {
+    const screened = screenEvidence(retrieved);
+    const evidence = screened.evidence;
+    if (screened.flagged && !evidence.length) return { answer: abstain('The retrieved excerpts contained potential model-directed instructions but no remaining usable factual evidence. Check the original document.'), stage: 'instruction_screen_no_evidence', attempts: 0, draftClaims: 0 };
     if (!evidence.length) return { answer: abstain(), stage: 'no_retrieved_chunks', attempts: 0, draftClaims: 0 };
     let reason: DraftReason | undefined;
     let conflictSeen = false;
@@ -42,7 +52,7 @@ export async function answerFromEvidence(question: string, evidence: Evidence[],
             } else if (conflictSeen && answer.status !== 'conflicting_evidence') {
                 reason = 'unsupported_claims';
             } else if (await traced('answer.verify', { attempt, claims: draftClaims }, () => provider.verify(draft, evidence, question))) {
-                const explanation = [answer.explanation, isOverviewQuestion(question) ? 'This overview is limited to the information supported by the retrieved excerpts.' : ''].filter(Boolean).join(' ');
+                const explanation = [answer.explanation, screened.flagged ? screenedEvidenceNotice : '', isOverviewQuestion(question) ? 'This overview is limited to the information supported by the retrieved excerpts.' : ''].filter(Boolean).join(' ');
                 return { answer: { ...answer, explanation }, stage: attempt === 1 ? 'verified' : 'verified_after_repair', attempts: attempt, draftClaims };
             } else {
                 reason = 'unsupported_claims';
@@ -53,7 +63,7 @@ export async function answerFromEvidence(question: string, evidence: Evidence[],
             reason = 'invalid_citations';
         } else {
             reason = 'missing_evidence';
-            if (!isOverviewQuestion(question) || attempt === 2) return { answer, stage: 'model_abstained', attempts: attempt, draftClaims };
+            if ((!isOverviewQuestion(question) && !screened.flagged) || attempt === 2) return { answer, stage: 'model_abstained', attempts: attempt, draftClaims };
         }
         trace('answer.repair_decision', { attempt, reason });
     }

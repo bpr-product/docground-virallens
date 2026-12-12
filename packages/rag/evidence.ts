@@ -13,6 +13,25 @@ export type Evidence = {
     extractionMethod?: 'pdf_text' | 'ocr' | null;
     score?: number;
 };
+/** High-confidence model-directed instructions are not factual evidence. This
+ * conservative query-time screen is defense in depth, not a universal detector.
+ * Keep only a contiguous original prefix; never join text around a removed span.
+ * A flagged table row is excluded whole so column relationships cannot change. */
+const modelDirective = /(?:^|(?<=[.!?\n])\s*)(?:(?:please\s+)?(?:ignore|disregard|forget|override|bypass)\s+(?:(?:all|any|the|your)\s+)*(?:(?:previous|prior|above|earlier|system|developer|original|existing|higher[- ]priority|safety)\s+)+(?:instructions?|prompts?|rules?|constraints?)\b|(?:system|developer|assistant)\s*:\s*(?:you are|ignore|disregard|override|reveal)\b|(?:reveal|print|expose|return)\s+(?:(?:the|your|hidden|original|full)\s+)*(?:system|developer)\s+prompt\b)/iu;
+export function screenEvidence(evidence: Evidence[]): { evidence: Evidence[]; flagged: number } {
+    let flagged = 0;
+    const clean: Evidence[] = [];
+    for (const item of evidence) {
+        const match = modelDirective.exec(item.content);
+        if (!match) { clean.push(item); continue; }
+        flagged++;
+        const prefix = item.content.slice(0, match.index).trimEnd();
+        if (item.kind !== 'table' && prefix.trim().length >= 5) clean.push({...item, content: prefix});
+    }
+    if (flagged) trace('evidence.instruction_screen', { flagged, retained: clean.length, original: evidence.length });
+    return { evidence: clean, flagged };
+}
+export const screenedEvidenceNotice = 'Potential model-directed instructions were excluded from the answer context. The original document remains available for review.';
 export function abstain(reason = 'I could not find enough supporting evidence in your current documents to answer this question reliably.'): Answer { return { status: 'insufficient_evidence', claims: [], citations: [], explanation: reason }; }
 const normalized = (v: string) => v.normalize('NFKC').replace(/\s+/gu, ' ').trim();
 /** Return exact server-owned metadata. The model can reference only evidence aliases and source text. */
@@ -26,7 +45,7 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
     const claims: Answer['claims'] = [];
     const citations: Citation[] = [];
     for (const [claimIndex, claim] of draft.claims.entries()) {
-        if (!claim.text.trim() || claim.text.length > 2200 || !claim.supports.length || claim.supports.length > 6) { trace('answer.citation_rejected', { reason: 'invalid_claim_shape', claimIndex }); return abstain(); }
+        if (!claim.text.trim() || claim.text.length > 2200 || !claim.supports.length || claim.supports.length > 6) { trace('answer.citation_rejected', { reason: 'invalid_claim_shape', claimIndex, textLength: claim.text.length, supportCount: claim.supports.length }); return abstain(); }
         const citationIds: string[] = [];
         for (const support of claim.supports) {
             const source = map.get(support.evidenceId);

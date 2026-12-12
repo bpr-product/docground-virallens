@@ -1,13 +1,15 @@
 import type { Answer, AnswerDraft } from '../core/contracts.ts';
-import { validateDraft, type Evidence } from './evidence.ts';
+import { validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 type Provider = { propose: (topic: string, evidence: Evidence[]) => Promise<{evidenceId: string; quote?: string}[]>; verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>; review?: (draft: AnswerDraft,evidence: Evidence[],question: string)=>Promise<boolean[]> };
 /** Count distinct verified documents on the server. Never turn a sample into an exact total. */
-export async function discover(topic: string, evidence: Evidence[], searchable: number, provider: Provider): Promise<Answer> {
+export async function discover(topic: string, retrieved: Evidence[], searchable: number, provider: Provider): Promise<Answer> {
+    const screened = screenEvidence(retrieved);
+    const evidence = screened.evidence;
     const examined = new Set(evidence.map(e => e.documentId)).size;
     const coverage = `Examined candidate excerpts from ${examined} of ${searchable} searchable documents. This is a relevance search, not an exhaustive classification or exact library count.`;
     const none = (reason: string): Answer => ({ status: 'insufficient_evidence', claims: [], citations: [], explanation: `${reason} ${coverage}` });
-    if (!evidence.length) return none('No candidate documents were available.');
+    if (!evidence.length) return none(screened.flagged ? 'No usable factual excerpts remained after screening model-directed instructions.' : 'No candidate documents were available.');
     const matches = await traced('discovery.propose', { examined, topic: traceContent(topic) }, () => provider.propose(topic, evidence));
     const seen = new Set<string>();
     const claims: AnswerDraft['claims'] = [];
@@ -32,5 +34,5 @@ export async function discover(topic: string, evidence: Evidence[], searchable: 
     if (!answer.claims.length) return none('The proposed document matches could not be verified reliably.');
     const count = new Set(answer.citations.map(c => c.documentId)).size;
     trace('discovery.completed', { examined, searchable, confirmedDocuments: count });
-    return { ...answer, explanation: `Found ${count} verified matching ${count === 1 ? 'document' : 'documents'}. ${coverage}` };
+    return { ...answer, explanation: `Found ${count} verified matching ${count === 1 ? 'document' : 'documents'}. ${coverage}${screened.flagged ? ` ${screenedEvidenceNotice}` : ''}` };
 }

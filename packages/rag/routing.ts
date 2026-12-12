@@ -1,6 +1,6 @@
 import type { Answer, MetadataSource } from '../core/contracts.ts';
 import { needsQuestionContext } from './evidence.ts';
-export type Route = { kind: 'content' | 'guidance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string };
+export type Route = { kind: 'content' | 'guidance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string };
 export type DocumentContext = { id: string; name: string; versionId: string | null; status: string };
 export type HistoryTurn = { question: string; answer: string; sources: { documentId: string; versionId: string; documentName: string }[] };
 /** Normalize only common library words; never modify filenames or content retrieval text. */
@@ -31,6 +31,8 @@ export function routeQuestion(question: string): Route {
     const q = question.trim().replace(/[.!?]+$/, '').replace(/\s+/g, ' ').replace(/\brealted\b/gi, 'related');
     if (isCapabilityQuestion(question)) return { kind: 'guidance' };
     if (inventoryRequest(question)) return { kind: 'metadata', field: 'inventory' };
+    // Library activity is not a question about revisions described inside a PDF.
+    if (/^(?:(?:any|what(?: are| is)?|show(?: me)?|list) (?:the )?(?:recent |latest |new )?(?:updates?|updated|changes?|activity) (?:on|to|in|for|of|with) (?:my |the |our |uploaded )?(?:documents?|files?|pdfs?|reports?)|(?:which|what) (?:of )?(?:my |the )?(?:documents?|files?|pdfs?|reports?) (?:have been |were |are )?(?:recently )?(?:updated|replaced)|(?:any|are there any) (?:new|updated|recently uploaded) (?:documents?|files?|pdfs?|reports?))$/i.test(libraryQuestion(question))) return { kind: 'metadata', field: 'updates' };
     if (/^(?:open|show|view) (?:the )?(?:supporting |previous |answer )?(?:citations|sources)$/i.test(q)) return { kind: 'guidance' };
     if (/^(?:observe|watch) (?:the )?interface\b/i.test(q)) return { kind: 'guidance' };
     if (/\bwhen\b.*\b(?:did i|did we|was|were|have i|has .* been)\b.*\b(?:upload(?:ed)?|add(?:ed)?)\b/i.test(q) && !/\b(?:according to|in the report|report says)\b/i.test(q)) return { kind: 'metadata', field: /\b(?:latest|current|new|replacement|version)\b/i.test(q) ? 'version_uploaded' : 'uploaded' };
@@ -64,7 +66,7 @@ export function recentSources(history: HistoryTurn[], docs: DocumentContext[]): 
     // never silently fall back to an older, unrelated document.
     for (const turn of [...history].reverse()) {
         const route = routeQuestion(turn.question);
-        if (route.kind === 'guidance' || (route.kind === 'metadata' && ['count','list','inventory'].includes(route.field))) continue;
+        if (route.kind === 'guidance' || (route.kind === 'metadata' && ['count','list','inventory','updates'].includes(route.field))) continue;
         if (!turn.sources.length) {
             if (route.kind === 'discovery') return [];
             continue;
@@ -143,6 +145,16 @@ export function metadataAnswer(field: Extract<Route, {kind:'metadata'}>['field']
         if (field === 'count') return {...base,claims:[summary],metadataSources:rows.map(row=>source(row,'Processing status',row.status))};
         const claims = rows.map(row=>({text: `${row.name} — ${field === 'inventory' ? (row.pageCount === null ? 'page count unavailable' : `${row.pageCount} ${row.pageCount===1?'page':'pages'}`) + ' · ' : ''}${row.status === 'partial' ? 'partially searchable' : row.status === 'failed' ? 'not searchable' : row.status}.`,citationIds:[]}));
         return {...base, claims:[summary,...claims],metadataSources:rows.flatMap(row=>[source(row,'Processing status',row.status),...(field==='inventory'?[source(row,'Page count',row.pageCount===null?'Not available':String(row.pageCount))]:[])])};
+    }
+    if (field === 'updates') {
+        const sorted = [...rows].sort((a,b) => Date.parse(b.versionUploadedAt ?? b.firstUploadedAt ?? '1970-01-01') - Date.parse(a.versionUploadedAt ?? a.firstUploadedAt ?? '1970-01-01') || a.name.localeCompare(b.name));
+        if (!sorted.length) return {...base, claims:[{text:'There are no accepted document uploads in this scope yet.', citationIds:[]}], metadataSources:[]};
+        const label = 'Latest accepted version upload (UTC)';
+        const later = sorted.filter(row => (row.versionNumber ?? 0) > 1).length;
+        return {...base, explanation: `${base.explanation} This is the current library activity, not a comparison with your last visit or a check for changes outside DocGround.`, claims: [
+            {text:`Here is the latest upload/version activity for your ${sorted.length} ${sorted.length === 1 ? 'document' : 'documents'}, newest first. ${later ? `${later} ${later === 1 ? 'document has' : 'documents have'} a later-numbered accepted version.` : 'No later-numbered accepted versions are recorded.'}`, citationIds:[]},
+            ...sorted.map(row=>({text:`${row.name} — ${row.versionNumber === null ? 'version unavailable' : `version ${row.versionNumber}`} · ${row.versionUploadedAt ? `accepted ${time(row.versionUploadedAt)} (UTC)` : 'upload time unavailable'} · ${row.status === 'partial' ? 'partially searchable' : row.status === 'failed' ? 'not searchable' : row.status}.`, citationIds:[]})),
+        ], metadataSources: sorted.flatMap(row=>[source(row,'Version',row.versionNumber === null ? 'Not available' : String(row.versionNumber)),source(row,label,row.versionUploadedAt ? time(row.versionUploadedAt) : 'Not available'),source(row,'Processing status',row.status)])};
     }
     const row = rows.find(r => r.id === targetId);
     if (!row) return clarifyDocument();

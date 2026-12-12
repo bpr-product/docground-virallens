@@ -135,7 +135,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             return existing;
         if (route.kind === 'metadata') {
             const rows = await traced('metadata.read', { field: route.field }, () => libraryRecords(tx, ws, start.scope));
-            const target = ['count','list','inventory'].includes(route.field) ? undefined : resolveDocument(question, rows, start.history, start.scope);
+            const target = ['count','list','inventory','updates'].includes(route.field) ? undefined : resolveDocument(question, rows, start.history, start.scope);
             answer = metadataAnswer(route.field, rows, target?.id);
             // Metadata is a point-in-time record. Unlike PDF citations, it can describe a failed upload.
             // Every returned record is tied to a current, accepted version, so existing deletion and
