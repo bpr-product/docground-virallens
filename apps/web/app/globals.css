@@ -557,3 +557,5 @@ section.loading { flex: 1; }
   .reading-hl, .sweep, .fresh *, .auth-demo *, .demo-sheet mark, .evidence-context mark { animation: none !important; transition: none !important; }
   ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .01ms !important; }
 }
+
+.recent-title .recent-pending { flex-shrink:0; margin-left:auto; color:var(--pine); }

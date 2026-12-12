@@ -109,10 +109,9 @@ function primaryLibraryQuery(plan:IntentPlan):LibraryQuery{
  * The review cannot add operations or read records; it can only reject a plan. */
 export function validateCatalogCoverage(plan:IntentPlan,requirements:string):void{
     const invalid=(reason:string):never=>{throw new AppError(503,'AI_INVALID_RESPONSE',reason,true);};
-    if(intentDomain(plan)!=='catalog'){
-        if(requirements!=='')invalid('Non-catalog review must leave catalog requirements empty.');
-        return;
-    }
+    // This field is meaningful only for a catalog executor. An approved
+    // document route must not fail because a flat-schema field is populated.
+    if(intentDomain(plan)!=='catalog')return;
     if(typeof requirements!=='string'||!requirements.trim()||requirements.length>120)invalid('Independently identify the requested catalog operations and metrics.');
     const allowed=new Set(libraryOperations.flatMap(op=>libraryMetrics.filter(metric=>op!=='sum'||metric==='pages'||metric==='size').map(metric=>catalogTaskKey(op,metric))));
     const requested=requirements.split(',').map(x=>x.trim());
@@ -124,6 +123,14 @@ export function validateCatalogCoverage(plan:IntentPlan,requirements:string):voi
     else provided=['list:'+plan.intent];
     const missing=requested.filter(task=>!provided.includes(task));
     if(missing.length)invalid('The plan omits requested catalog operations: '+[...new Set(missing)].join(', ')+'. Use one typed operation per requested result.');
+}
+export type IntentReview={domain:IntentDomain;verdict:'accept'|'revise';feedback:string;catalogRequirements:string};
+/** All domains still require independent agreement; applicable catalog
+ * operations must be complete. Irrelevant fields grant no execution rights. */
+export function validateIntentReview(plan:IntentPlan,review:IntentReview):void{
+    if(review.verdict!=='accept'||review.domain!==intentDomain(plan))
+        throw new AppError(503,'AI_INVALID_RESPONSE','The operation does not match the current request. '+(review.feedback||'Re-evaluate the requested data domain and subject.'),true);
+    validateCatalogCoverage(plan,review.catalogRequirements);
 }
 export function routeFromIntent(plan: IntentPlan): Route {
     switch(plan.intent){

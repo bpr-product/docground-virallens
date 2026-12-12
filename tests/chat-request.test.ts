@@ -6,6 +6,7 @@ import { blockingQueryError, chatPhaseLabel, savedMessage, scopeCoverage, settle
 import type { ChatPhase } from '../apps/web/lib/chat-request.ts';
 import { InFlightAnswers } from '../packages/rag/in-flight.ts';
 import { AppError } from '../packages/core/errors.ts';
+import { ConversationRequests } from '../apps/web/lib/conversation-requests.ts';
 
 const attempt = { conversationId: 'chat-one', requestId: 'request-one', question: 'What is the price of RF-240?' };
 const message: Message = { id: 'message-one', requestId: attempt.requestId, question: attempt.question, answer: { status: 'answered', claims: [], citations: [], explanation: '' }, createdAt: '2026-12-11T00:00:00Z', knowledgeRevision: '1' };
@@ -218,4 +219,48 @@ test('a real HTTP connection dropped after saving recovers history without resen
         server.closeAllConnections();
         await new Promise<void>(resolve => server.close(() => resolve()));
     }
+});
+
+test('navigation preserves the pending question and commits once to the originating chat',async()=>{
+    const requests=new ConversationRequests(),response=deferred<Message>();
+    let selected=empty.id,sends=0;
+    const token=requests.start(empty.id,attempt)!;const cache=new Map<string,Chat>();
+    const work=settleChatRequest(attempt,{send:()=>{sends++;return response.promise;},readHistory:async()=>saved,isCurrent:()=>requests.current(token),onPhase:p=>requests.phase(token,p),wait:immediate});
+    selected='chat-two';assert.equal(requests.snapshot().entries.get(selected),undefined);
+    assert.equal(requests.snapshot().entries.get(empty.id)?.attempt.question,attempt.question);
+    assert.equal(token.controller.signal.aborted,false);
+    assert.equal(requests.start(selected,{...attempt,conversationId:selected}),null);
+    selected=empty.id;assert.equal(requests.snapshot().entries.get(selected)?.busy,true);
+    selected='chat-two';response.resolve(message);
+    const result=await work;assert.ok(result);cache.set(token.key,result);requests.complete(token);requests.release(token);
+    assert.equal(cache.get(selected),undefined);assert.equal(cache.get(empty.id),saved);assert.equal(sends,1);
+    assert.equal(requests.snapshot().busy,false);assert.equal(requests.snapshot().entries.size,0);
+});
+test('creating a chat binds a pending draft to its server conversation without contaminating another draft',()=>{
+    const requests=new ConversationRequests();const token=requests.start('draft:1',{question:attempt.question,requestId:attempt.requestId})!;
+    requests.discardInactiveDraft('draft:1');assert.equal(requests.bind(token,empty.id),true);
+    assert.equal(requests.snapshot().entries.get('draft:1'),undefined);assert.equal(requests.snapshot().entries.get('draft:2'),undefined);
+    assert.equal(requests.snapshot().entries.get(empty.id)?.attempt.conversationId,empty.id);
+    requests.fail(token,{message:'Retry later',retry:true,reference:'ref'});requests.release(token);
+    assert.equal(requests.snapshot().entries.get(empty.id)?.issue?.reference,'ref');
+    assert.equal(requests.reconcile(empty.id,{...saved,id:'chat-two'}),false);assert.equal(requests.reconcile(empty.id,saved),true);
+});
+test('only origin deletion or lifecycle invalidation cancels a request, and stale releases cannot affect a new request',()=>{
+    const requests=new ConversationRequests();const token=requests.start(empty.id,attempt)!;
+    requests.cancel('other');assert.equal(requests.current(token),true);
+    requests.cancel(empty.id);assert.equal(token.controller.signal.aborted,true);assert.equal(requests.snapshot().entries.size,0);
+    assert.equal(requests.start('other',{...attempt,conversationId:'other'}),null);
+    requests.release(token);const next=requests.start('other',{...attempt,requestId:'next',conversationId:'other'})!;
+    requests.release(token);assert.equal(requests.current(next),true);
+    requests.cancelAll();assert.equal(requests.current(next),false);assert.equal(requests.snapshot().entries.size,0);
+    requests.release(next);assert.equal(requests.snapshot().busy,false);
+});
+test('failed attempts remain retryable after another chat completes',()=>{
+    const requests=new ConversationRequests();const first=requests.start(empty.id,attempt)!;
+    requests.fail(first,{message:'Connection interrupted',retry:true});requests.release(first);
+    const second=requests.start('other',{...attempt,requestId:'second',conversationId:'other'})!;
+    requests.complete(second);requests.release(second);
+    assert.equal(requests.snapshot().entries.get(empty.id)?.attempt.requestId,attempt.requestId);
+    const retry=requests.start(empty.id,requests.snapshot().entries.get(empty.id)!.attempt)!;
+    assert.equal(retry.attempt.requestId,attempt.requestId);requests.cancelAll();requests.release(retry);
 });

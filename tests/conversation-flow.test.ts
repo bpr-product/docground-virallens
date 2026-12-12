@@ -2,11 +2,11 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,resolveDocument,metadataAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
 import {answerFromEvidence,reviewedSubset} from '../packages/rag/answering.ts';
-import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,validateCatalogCoverage,type IntentPlan} from '../packages/rag/intent.ts';
+import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,initialRoute,intentDomain,referenceHistory,validateCatalogCoverage,validateIntentReview,type IntentPlan} from '../packages/rag/intent.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
-import {AppError} from '../packages/core/errors.ts';
+import {AppError,problem} from '../packages/core/errors.ts';
 import {formatLibraryText,claimMarkers} from '../apps/web/lib/answer-details.ts';
 import {queryLibrary,queryLibraryBatch,decodeAdditionalLibraryQueries} from '../packages/rag/library-query.ts';
 import type {LibraryRow} from '../packages/rag/routing.ts';
@@ -359,4 +359,26 @@ test('catalog composition preserves every operation, independently reviewed cove
     assert.throws(()=>validateIntent({...plan,libraryExtra:'max:size:all:asc:0'}),/Duplicate catalog/);
     assert.throws(()=>validateIntent({...plan,intent:'content'}),/metadata-only/);
     assert.throws(()=>validateIntent({...plan,quote:'roofing'}),/metadata-only/);
+});
+
+test('accepted document facts do not fail on unused catalog fields',()=>{
+    const question='What is the expiry duration of an OAuth access token?';
+    const source={id:'aster',name:'AsterFlow_Technical_Documentation.pdf',versionId:'v1',status:'ready'};
+    const input=intentInput(question,[source],[]);
+    const plan=validateIntent(semanticPlan({intent:'content',query:'OAuth access token expiry duration'}),input);
+    for(const catalogRequirements of ['', 'none','list:pages','duration:seconds','  ']){
+        assert.doesNotThrow(()=>validateIntentReview(plan,{domain:'document',verdict:'accept',feedback:'',catalogRequirements}));
+        assert.deepEqual(routeFromIntent(plan),{kind:'content'});
+    }
+    assert.throws(()=>validateIntentReview(plan,{domain:'catalog',verdict:'accept',feedback:'',catalogRequirements:'list:pages'}),/does not match/);
+    assert.throws(()=>validateIntentReview(plan,{domain:'document',verdict:'revise',feedback:'wrong subject',catalogRequirements:''}),/does not match/);
+    const catalog=semanticPlan({intent:'library_query',libraryOperation:'max',libraryMetric:'size'});
+    assert.throws(()=>validateIntentReview(catalog,{domain:'catalog',verdict:'accept',feedback:'',catalogRequirements:'max:size,max:pages'}),/omits requested/);
+    assert.throws(()=>validateIntentReview(catalog,{domain:'catalog',verdict:'accept',feedback:'',catalogRequirements:'none'}),/valid operation/);
+});
+test('public errors do not expose internal model protocol details',()=>{
+    const error=new AppError(503,'AI_INVALID_RESPONSE','Non-catalog review must leave catalog requirements empty.',true);
+    const envelope=problem(error,'synthetic-reference');
+    assert.equal(envelope.code,'AI_INVALID_RESPONSE');assert.equal(envelope.requestId,'synthetic-reference');assert.equal(envelope.retryable,true);
+    assert.doesNotMatch(envelope.detail,/catalog requirements/);assert.match(error.message,/catalog requirements/);
 });
