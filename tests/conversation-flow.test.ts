@@ -1,13 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
+import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
 import {answerFromEvidence} from '../packages/rag/answering.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
 import {AppError} from '../packages/core/errors.ts';
 import {formatLibraryText,claimMarkers} from '../apps/web/lib/answer-details.ts';
-import type {AnswerDraft,Citation} from '../packages/core/contracts.ts';
+import type {Answer,AnswerDraft,Citation} from '../packages/core/contracts.ts';
 const docs:DocumentContext[]=[{id:'catalog',name:'RidgeLine_FieldOps_v1.pdf',versionId:'v3',status:'ready'},{id:'policy',name:'employee policy.pdf',versionId:'v1',status:'ready'},{id:'roof',name:'Roof.pdf',versionId:'v2',status:'partial'}];
 const row:Evidence={id:'E1',chunkId:'catalog-chunk',documentId:'catalog',versionId:'v3',documentName:docs[0]!.name,pageNumber:3,kind:'table',extractionMethod:'pdf_text',content:'Section: Material catalog: West region\nTable 1, row 3\nSKU: RF-240\nMaterial: Roofing sheet B\nUnit: sheet\nUnit price (INR): 1,450'};
 const citation:Citation={id:'cite-1',chunkId:row.chunkId,documentId:row.documentId,versionId:row.versionId,documentName:row.documentName,pageNumber:3,quote:'Unit price (INR): 1,450',claimIndex:0};
@@ -124,4 +124,38 @@ test('natural money questions validate explicit equations containing currency to
     assert.equal(checkExplicitCalculations(followup,['10 × 1,450 INR = 14,500 INR']),true);
     assert.equal(checkExplicitCalculations(followup,['10 × 1,450 INR = 14,000 INR']),false);
     assert.equal(checkExplicitCalculations('What would 3 units cost?',['3 × EUR 2.35 = EUR 7.05']),true);
+});
+
+test('standalone introductions and session help work without documents; mixed questions still search',()=>{
+    for(const q of ['my name is xyz','Hello, my name is Bala Pradeep!','what we can do today ?','What can we do today?','How do we get started?','How are you?','Okay']) {
+        assert.equal(routeQuestion(q).kind,'guidance',q);
+        const a=guidanceFor(q);assert.equal(a.status,'guidance');assert.equal(a.citations.length,0);assert.ok(a.explanation);
+    }
+    assert.match(guidanceFor('my name is xyz').explanation,/Nice to meet you, xyz/);
+    for(const q of ['My name is listed where?','My name is xyz and what is the price of RF-240?','What can we do today according to the report?','What is my name in the document?','Which document contains roof measurements?']) assert.notEqual(routeQuestion(q).kind,'guidance',q);
+});
+test('source attribution uses the previous saved citations and preserves original content context',()=>{
+    for(const q of ['from which document you get this ?','Which document did you get this from?','Where did you get that information?','Which pages did you use?','Show me the sources for your previous answer','Which file is this from?']) assert.equal(routeQuestion(q).kind,'provenance',q);
+    for(const q of ['Which document contains roof measurements?','Where did you get the roof area in Roof.pdf?','What is the source of the water in this report?']) assert.notEqual(routeQuestion(q).kind,'provenance',q);
+    const answer:Answer={status:'answered',claims:[{text:previous.answer,citationIds:[citation.id]}],citations:[citation],explanation:''};
+    const result=provenanceAnswer(answer,docs);
+    assert.equal(result.status,'answered');assert.match(result.claims[0]!.text,/RidgeLine_FieldOps_v1\.pdf — page 3/);
+    assert.equal(result.citations[0]!.chunkId,citation.chunkId);assert.equal(result.citations[0]!.quote,citation.quote);assert.notEqual(result.citations[0]!.id,citation.id);assert.equal(result.citations[0]!.claimIndex,0);assert.deepEqual(result.claims[0]!.citationIds,[result.citations[0]!.id]);
+    const attribution:HistoryTurn={question:'from which document you get this ?',answer:result.claims[0]!.text,status:result.status,citations:result.citations,sources:previous.sources};
+    assert.equal(contextualTurn(followup,docs,[previous,attribution],null),previous);
+});
+test('source attribution preserves all pages and all documents, including partial extraction, and rejects stale or foreign sources',()=>{
+    const citations=Array.from({length:15},(_,i):Citation=>({...citation,id:'cite-'+i,pageNumber:i+1,chunkId:'chunk-'+i}));
+    const roof:Citation={...citation,id:'roof-cite',documentId:'roof',versionId:'v2',documentName:'Roof.pdf',pageNumber:9,chunkId:'roof-chunk',claimIndex:1};
+    const answer:Answer={status:'conflicting_evidence',claims:[{text:'One source',citationIds:citations.map(c=>c.id)},{text:'Another source',citationIds:[roof.id]}],citations:[...citations,roof],explanation:''};
+    const result=provenanceAnswer(answer,docs);
+    assert.equal(result.status,'answered');assert.equal(result.claims.length,2);assert.equal(result.citations.length,16);assert.match(result.claims[0]!.text,/14, 15/);assert.match(result.claims[1]!.text,/Roof\.pdf — page 9/);
+    for(const scope of [docs.slice(0,2),[{...docs[0]!,versionId:'old'},...docs.slice(1)],[{...docs[0]!,status:'failed'},...docs.slice(1)]]) {
+        const blocked=provenanceAnswer(answer,scope);assert.equal(blocked.status,'guidance');assert.equal(blocked.citations.length,0);assert.equal(blocked.claims.length,0);
+    }
+    const broken=provenanceAnswer({...answer,claims:[]},docs);assert.equal(broken.citations.length,0);
+    for(const prior of [undefined,{status:'invalidated',claims:[],citations:[],explanation:''},{status:'insufficient_evidence',claims:[],citations:[],explanation:''},{status:'metadata',claims:[],citations:[],explanation:''},{status:'guidance',claims:[],citations:[],explanation:''}] as (Answer|undefined)[]) {
+        const a=provenanceAnswer(prior,docs);assert.equal(a.status,'guidance');assert.equal(a.citations.length,0);
+        if(prior?.status==='metadata') assert.match(a.explanation,/library records/);
+    }
 });
