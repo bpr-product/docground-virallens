@@ -12,6 +12,7 @@ import { withIngestionAdmission } from '../providers/ai-gateway.ts';
 import { isWorkerAdmissionError } from '../core/ai-budget.ts';
 import { groqBackupEnabled } from '../core/config.ts';
 import { embeddingUnavailable } from '../providers/availability.ts';
+import { indexWarnings,searchableStatus } from './health.ts';
 export interface Job {
     id: string;
     workspace_id: string;
@@ -42,6 +43,54 @@ async function ensurePending(tx: Tx, job: Job) { const { rows: [v] } = await tx.
 }>(`SELECT v.storage_key,v.page_count,v.parser,v.embedding_model,v.status,v.warnings,d.active_version_id FROM docground.versions v JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id WHERE v.id=$1 AND d.id=$2 AND d.pending_version_id=v.id AND d.status IN ('processing','updating') AND v.status IN ('queued','extracting','embedding','indexing')`, [job.version_id, job.document_id]); if (!v)
     throw new LeaseLost(); return v; }
 async function complete(tx: Tx, job: Job) { await tx.query(`UPDATE docground.jobs SET status='completed',lease_token=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND lease_token=$2`, [job.id, job.lease_token]); }
+/** Same fenced write path for first indexing and repair. */
+async function fillMissingEmbeddings(job:Job,signal:AbortSignal,ensure:(tx:Tx)=>Promise<unknown>,allowTextOnly:boolean,embed:typeof embedTexts=embedTexts){
+    let batchNumber = 0;
+    let textOnly=false;
+    while (true) {
+        signal.throwIfAborted();
+        const rows = await scoped(job, async (tx) => { await ensure(tx); return (await tx.query<{
+            id: string;
+            content: string;
+        }>(`SELECT id,content FROM docground.chunks WHERE version_id=$1 AND embedding IS NULL ORDER BY ordinal LIMIT 16`, [job.version_id])).rows; });
+        if (!rows.length)
+            break;
+        batchNumber++;
+        let vectors:number[][];
+        try{vectors=await traced('ingest.embedding_batch', { batch: batchNumber, count: rows.length, model: activeModels.embedding, inputCharacters: rows.reduce((n,r) => n + r.content.length, 0) }, () => withIngestionAdmission(job.workspace_id,signal,()=>embed(rows.map(r => r.content), signal)));}
+        catch(error){signal.throwIfAborted();if(!allowTextOnly||!groqBackupEnabled||!embeddingUnavailable(error))throw error;textOnly=true;trace('ingest.text_search_available',{code:error instanceof AppError?error.code:'UNKNOWN'});break;}
+        signal.throwIfAborted();
+        await scoped(job, async (tx) => { await ensure(tx); const data = rows.map((row, i) => ({ id: row.id, embedding: `[${vectors[i]!.join(',')}]` })); await tx.query(`UPDATE docground.chunks c SET embedding=x.embedding::vector FROM jsonb_to_recordset($1::jsonb) AS x(id uuid,embedding text) WHERE c.id=x.id AND c.version_id=$2 AND c.embedding IS NULL`, [JSON.stringify(data), job.version_id]); });
+        trace('ingest.embeddings_persisted', { batch: batchNumber, count: vectors.length, dimensions: vectors[0]?.length });
+    }
+    return textOnly;
+}
+async function repairTarget(tx:Tx,job:Job){
+    const {rows:[row]}=await tx.query<{warnings:string[];embedding_model:string}>(`SELECT v.warnings,v.embedding_model FROM docground.documents d JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.id=$1 AND d.status='partial' AND v.id=$2 AND v.status='partial'`,[job.document_id,job.version_id]);
+    return row;
+}
+async function ensureRepair(tx:Tx,job:Job){
+    const row=await repairTarget(tx,job);
+    if(!row||row.embedding_model!==activeModels.embedding)throw new LeaseLost();
+    return row;
+}
+/** Repair never re-extracts, invalidates existing citations or creates a
+ * duplicate version. Only after all chunks are indexed does coverage change. */
+export async function repairPartialIndex(job:Job,signal:AbortSignal,embed:typeof embedTexts=embedTexts){
+    await scoped(job,async tx=>{await ensureRepair(tx,job);await tx.query('UPDATE docground.versions SET error_code=NULL WHERE id=$1',[job.version_id]);});
+    await fillMissingEmbeddings(job,signal,tx=>ensureRepair(tx,job),false,embed);
+    await scoped(job,async tx=>{
+        const row=await ensureRepair(tx,job);
+        const {rows:[counts]}=await tx.query<{total:number;missing:number}>(`SELECT count(*)::int AS total,count(*) FILTER (WHERE embedding IS NULL OR vector_dims(embedding)<>$2)::int AS missing FROM docground.chunks WHERE version_id=$1`,[job.version_id,activeModels.dimensions]);
+        if(!counts||!counts.total||counts.missing)throw new AppError(503,'AI_INVALID_RESPONSE','AI indexing is still incomplete.',true);
+        const warnings=indexWarnings(row.warnings,0),status=searchableStatus(warnings);
+        await tx.query('UPDATE docground.versions SET status=$2,error_code=NULL,warnings=$3 WHERE id=$1',[job.version_id,status,JSON.stringify(warnings)]);
+        await tx.query('UPDATE docground.documents SET status=$2,updated_at=now() WHERE id=$1',[job.document_id,status]);
+        await bumpRevision(tx,job.workspace_id);
+        await complete(tx,job);
+        trace('ingest.index_repaired',{status,chunks:counts.total});
+    });
+}
 async function ingest(job: Job, signal: AbortSignal) {
     const initial = await scoped(job, async (tx) => { const v = await ensurePending(tx, job); const { rows: [r] } = await tx.query<{
         count: string;
@@ -72,29 +121,12 @@ async function ingest(job: Job, signal: AbortSignal) {
         });
         trace('ingest.chunks_persisted', { count: chunks.length });
     }
-    let batchNumber = 0;
-    let textOnly=false;
-    while (true) {
-        signal.throwIfAborted();
-        const rows = await scoped(job, async (tx) => { await ensurePending(tx, job); return (await tx.query<{
-            id: string;
-            content: string;
-        }>(`SELECT id,content FROM docground.chunks WHERE version_id=$1 AND embedding IS NULL ORDER BY ordinal LIMIT 16`, [job.version_id])).rows; });
-        if (!rows.length)
-            break;
-        batchNumber++;
-        let vectors:number[][];
-        try{vectors=await traced('ingest.embedding_batch', { batch: batchNumber, count: rows.length, model: activeModels.embedding, inputCharacters: rows.reduce((n,r) => n + r.content.length, 0) }, () => withIngestionAdmission(job.workspace_id,signal,()=>embedTexts(rows.map(r => r.content), signal)));}
-        catch(error){signal.throwIfAborted();if(!groqBackupEnabled||!embeddingUnavailable(error))throw error;textOnly=true;trace('ingest.text_search_available',{code:error instanceof AppError?error.code:'UNKNOWN'});break;}
-        signal.throwIfAborted();
-        await scoped(job, async (tx) => { await ensurePending(tx, job); const data = rows.map((row, i) => ({ id: row.id, embedding: `[${vectors[i]!.join(',')}]` })); await tx.query(`UPDATE docground.chunks c SET embedding=x.embedding::vector FROM jsonb_to_recordset($1::jsonb) AS x(id uuid,embedding text) WHERE c.id=x.id AND c.version_id=$2 AND c.embedding IS NULL`, [JSON.stringify(data), job.version_id]); });
-        trace('ingest.embeddings_persisted', { batch: batchNumber, count: vectors.length, dimensions: vectors[0]?.length });
-    }
+    const textOnly=await fillMissingEmbeddings(job,signal,tx=>ensurePending(tx,job),true);
     const final = await scoped(job, async (tx) => { const v = await ensurePending(tx, job); const { rows: [check] } = await tx.query<{
         total: string;
         missing: string;
     }>(`SELECT count(*)::text AS total,count(*) FILTER (WHERE embedding IS NULL)::text AS missing FROM docground.chunks WHERE version_id=$1`, [job.version_id]); if (!check || Number(check.total) === 0 || (Number(check.missing) !== 0&&!textOnly))
-        throw new Error('Incomplete index'); const warnings=[...v.warnings];if(Number(check.missing)>0)warnings.push('Semantic indexing is incomplete. Extracted text is searchable; replace the PDF after AI capacity returns to rebuild semantic search.');const status = warnings.length ? 'partial' : 'ready'; if (v.active_version_id)
+        throw new Error('Incomplete index'); const warnings=indexWarnings(v.warnings,Number(check.missing));const status=searchableStatus(warnings); if (v.active_version_id)
         await tx.query(`UPDATE docground.versions SET status='superseded' WHERE id=$1`, [v.active_version_id]); await tx.query(`UPDATE docground.versions SET status=$2,error_code=NULL,warnings=$3 WHERE id=$1`, [job.version_id, status,JSON.stringify(warnings)]); await tx.query(`UPDATE docground.documents SET active_version_id=$2,pending_version_id=NULL,status=$3,updated_at=now() WHERE id=$1`, [job.document_id, job.version_id, status]); await bumpRevision(tx, job.workspace_id); await complete(tx, job); return { status, total: Number(check.total), missing: Number(check.missing), warnings }; });
     trace('ingest.completed', final);
 }
@@ -152,8 +184,11 @@ export async function runJob(job: Job, signal: AbortSignal) {
     try {
         if (job.attempts > policy.maxAttempts)
             throw new AppError(503, 'ATTEMPTS_EXHAUSTED', 'Processing attempts exhausted.');
-        if (job.kind === 'ingest')
-            await ingest(job, signal);
+        if (job.kind === 'ingest') {
+            const repair=await scoped(job,tx=>repairTarget(tx,job));
+            if(repair)await repairPartialIndex(job,signal);
+            else await ingest(job,signal);
+        }
         else if (job.kind === 'expire_upload')
             await expireUpload(job);
         else
@@ -169,15 +204,18 @@ export async function runJob(job: Job, signal: AbortSignal) {
         trace('job_failure', { jobId: job.id, kind: job.kind, attempt: job.attempts, code, retry });
         try {
             await scoped(job, async (tx) => {
+                const repair=job.kind==='ingest'&&await repairTarget(tx,job);
                 if (retry) {
                     const delay = e instanceof Deferred ? e.seconds : admissionDeferred ? (code==='AI_BUDGET_EXHAUSTED'||code==='AI_QUOTA_EXHAUSTED'||code==='AI_PROVIDER_LIMIT'?300:30)+Math.floor(Math.random()*10) : Math.min(300, 2 ** job.attempts * 5) + Math.floor(Math.random() * 5);
                     await tx.query(`UPDATE docground.jobs SET status='queued',available_at=now()+($3*interval '1 second'),lease_until=NULL,lease_token=NULL,last_error=$4,attempts=attempts-($5::int) WHERE id=$1 AND lease_token=$2`, [job.id, job.lease_token, delay, code, deferred ? 1 : 0]);
-                    if (job.kind === 'ingest')
+                    if(repair)await tx.query('UPDATE docground.versions SET error_code=$2 WHERE id=$1',[job.version_id,code]);
+                    else if (job.kind === 'ingest')
                         await tx.query(`UPDATE docground.versions SET status='queued',error_code=$2 WHERE id=$1`, [job.version_id,admissionDeferred?code:null]);
                 }
                 else {
                     await tx.query(`UPDATE docground.jobs SET status='failed',lease_until=NULL,lease_token=NULL,last_error=$3 WHERE id=$1 AND lease_token=$2`, [job.id, job.lease_token, code]);
-                    if (job.kind === 'ingest') {
+                    if(repair)await tx.query('UPDATE docground.versions SET error_code=$2 WHERE id=$1',[job.version_id,code]);
+                    else if (job.kind === 'ingest') {
                         await tx.query(`UPDATE docground.versions SET status='failed',error_code=$2 WHERE id=$1`, [job.version_id, code]);
                         await tx.query(`UPDATE docground.documents SET status='failed',updated_at=now() WHERE id=$1 AND pending_version_id=$2 AND status<>'deleting'`, [job.document_id, job.version_id]);
                     }

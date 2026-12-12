@@ -143,6 +143,32 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
             });
             await forUser(users[1]!,async(tx,ws)=>assert.deepEqual(await retrieve(tx,ws,null,'RF-240 price',null),[]));
         });
+        await t.test('repair queues one current version, preserves original access and fills only missing embeddings',async()=>{
+            const {retryIndex,getDocument,authorizedFile}=await import('../../packages/documents/lifecycle.ts');
+            const {repairPartialIndex,claimJob}=await import('../../packages/documents/jobs.ts');
+            const {activeModels}=await import('../../packages/providers/ai.ts');
+            const {semanticWarning}=await import('../../packages/documents/health.ts');
+            const repairDoc=randomUUID(),repairVersion=randomUUID(),repairChunk=randomUUID(),failedDoc=randomUUID(),failedVersion=randomUUID();
+            await forUser(users[2]!,async(tx,ws)=>{
+                await tx.query(`INSERT INTO docground.documents(id,workspace_id,name,status) VALUES($1,$2,'repair.pdf','partial'),($3,$2,'failed.pdf','failed')`,[repairDoc,ws,failedDoc]);
+                await tx.query(`INSERT INTO docground.versions(id,workspace_id,document_id,number,storage_key,checksum,byte_size,page_count,embedding_model,status,warnings) VALUES($1,$2,$3,1,$1::uuid::text,'synthetic',1,1,$4,'partial',$5),($6,$2,$7,1,$6::uuid::text,'synthetic',1,1,$4,'failed','[]')`,[repairVersion,ws,repairDoc,activeModels.embedding,JSON.stringify([semanticWarning]),failedVersion,failedDoc]);
+                await tx.query('UPDATE docground.documents SET active_version_id=$2 WHERE id=$1',[repairDoc,repairVersion]);
+                await tx.query('UPDATE docground.documents SET pending_version_id=$2 WHERE id=$1',[failedDoc,failedVersion]);
+                await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,status) VALUES($1,$2,$3,'ingest','completed'),($1,$4,$5,'ingest','failed')`,[ws,repairDoc,repairVersion,failedDoc,failedVersion]);
+                await tx.query(`INSERT INTO docground.chunks(id,workspace_id,version_id,ordinal,page_number,kind,content) VALUES($1,$2,$3,0,1,'text','Synthetic source text.')`,[repairChunk,ws,repairVersion]);
+            });
+            const before=await getDocument(users[2]!,repairDoc);assert.equal(before.canRetryIndex,true);assert.equal(before.readablePages,1);assert.equal(before.indexedChunks,0);
+            assert.equal((await authorizedFile(users[2]!,failedDoc,failedVersion)).versionId,failedVersion);
+            await assert.rejects(authorizedFile(users[2]!,failedDoc),expected('NOT_FOUND'));
+            await assert.rejects(authorizedFile(users[1]!,failedDoc,failedVersion),expected('NOT_FOUND'));
+            await assert.rejects(retryIndex(users[1]!,repairDoc),expected('STATE_CHANGED'));
+            await Promise.all([retryIndex(users[2]!,repairDoc),retryIndex(users[2]!,repairDoc)]);
+            const job=await claimJob();assert.ok(job&&job.version_id===repairVersion);
+            let calls=0;await repairPartialIndex(job,new AbortController().signal,async(values)=>{calls++;return values.map(()=>Array.from({length:activeModels.dimensions},(_,i)=>i===0?1:0));});
+            assert.equal(calls,1);const after=await getDocument(users[2]!,repairDoc);assert.equal(after.status,'ready');assert.equal(after.versionId,repairVersion);assert.equal(after.indexedChunks,1);assert.equal(after.canRetryIndex,false);assert.deepEqual(after.warnings,[]);
+            await forUser(users[2]!,async(tx)=>{const r=await tx.query('SELECT id,content FROM docground.chunks WHERE version_id=$1',[repairVersion]);assert.deepEqual(r.rows,[{id:repairChunk,content:'Synthetic source text.'}]);});
+            await assert.rejects(retryIndex(users[2]!,repairDoc),expected('STATE_CHANGED'));
+        });
         await t.test('stale dependency, TTL and revision fences prevent reuse; source deletion cascades',async()=>{
             await forUser(users[0]!,async(tx,ws)=>{
                 await lockWorkspace(tx,ws);
