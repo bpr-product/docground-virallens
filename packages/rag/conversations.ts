@@ -94,7 +94,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const history:HistoryTurn[]=replies.filter(r=>!isGreeting(r.question)).map(r=>({
             question:r.question.slice(0,1000),status:r.answer.status,contextRole:r.answer.contextRole,
             citations:r.answer.citations.slice(0,12),answer:r.answer.claims.map(claim=>claim.text).join(' ').slice(0,1200),
-            sources:[...r.answer.citations,...(r.answer.metadataSources??[])].filter(s=>docs.some(d=>d.id===s.documentId)).map(({documentId,versionId,documentName})=>({documentId,versionId,documentName})).filter((s,i,all)=>all.findIndex(x=>x.documentId===s.documentId&&x.versionId===s.versionId)===i).slice(0,20),
+            sources:(r.answer.subjectSources??[...r.answer.citations,...(r.answer.metadataSources??[])]).filter(s=>docs.some(d=>d.id===s.documentId)).map(({documentId,versionId,documentName})=>({documentId,versionId,documentName})).filter((s,i,all)=>all.findIndex(x=>x.documentId===s.documentId&&x.versionId===s.versionId)===i).slice(0,20),
         }));
         return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,replies,history};
     });
@@ -237,8 +237,9 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             if (rowCount !== dependencies.length) throw conflict('Source information is no longer current. Please ask again.');
         }
         if(route.kind==='provenance')answer={...answer,contextRole:'provenance'};
-        else if((route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))||route.kind==='library_query')answer={...answer,contextRole:'auxiliary'};
+        else if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))answer={...answer,contextRole:'auxiliary'};
         else if(route.kind==='discovery')answer={...answer,contextRole:'discovery'};
+        else if(route.kind==='content'||route.kind==='metadata')answer={...answer,contextRole:'subject'};
         const { rows: [m] } = await tx.query<Message>(`INSERT INTO docground.messages(workspace_id,conversation_id,request_id,question,answer,knowledge_revision) VALUES($1,$2,$3,$4,$5,$6) RETURNING ${messageFields}`, [ws, id, requestId, question, JSON.stringify(answer), revision]);
         if (!m)
             throw new Error('Missing inserted message');
