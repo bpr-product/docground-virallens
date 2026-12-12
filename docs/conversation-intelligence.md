@@ -1,6 +1,6 @@
 # Conversation intelligence
 
-The semantic planner is an ordinary stage of the document-answer workflow, not a list of repaired user phrases. Exact inventory/capability operations, explicit provenance/discovery requests, greetings and the existing safely equivalent SKU-rate fast path stay inexpensive. Other natural-language requests pass through a bounded structured intent plan, even with no searchable PDFs. The prior introduction/session-help phrase patch was removed.
+The semantic planner is an ordinary stage of the document-answer workflow, not a list of repaired user phrases. Exact inventory/capability operations, explicit provenance requests, greetings and the existing safely equivalent SKU-rate fast path stay inexpensive. Content-filtered document selection and other natural-language requests pass through a bounded structured intent plan, even with no searchable PDFs. The prior introduction/session-help phrase patch was removed.
 
 ## Execution boundary
 
@@ -28,3 +28,7 @@ After the verified release is live, run:
 The opt-in conversation probes exercise previously unseen social wording, recall with no PDFs, source attribution, rephrasing, page totals and evidence-backed practical analysis in isolated synthetic accounts, as well as the existing concurrency, cache, calculation, injection, replacement and deletion checks. They use real provider quota; run once, not repeatedly against an exhausted allowance. A failure is a release blocker or explicit limitation, not an excuse to hardcode the expected fixture response. Review actual results and logs before claiming hosted behavior. Synthetic account records may remain; existing user documents are not modified.
 
 This is still a bounded document assistant, not unrestricted general-purpose ChatGPT. External knowledge, arbitrary database queries, arbitrary file actions, exhaustive understanding of incomplete extraction and every possible mixed request are not promised.
+
+## Document selection protocol
+
+The planner uses one typed library-query operation for selecting document sets. Ordinary inventory and metadata-only operations carry no PDF-content predicate and execute against accepted-version library records. The optional content predicate must be a verbatim user-authored span from the current request or an explicitly referenced prior user turn. Before PDF retrieval, a separate bounded semantic check must establish that the span really restricts PDF subject matter; an invalid plan may be repaired once with protocol feedback. A failed relevance search is never converted into a full-library result. Legacy exact inventory fast paths remain, but regex discovery is no longer an execution shortcut. Content-filtered selection currently supports unbounded list/count; unsupported combined operations must be clarified, not silently simplified. The hosted conversation verifier now tests empty and populated inventory with natural wording and typos, then a genuine topic restriction. These tests still require execution against the live model.
