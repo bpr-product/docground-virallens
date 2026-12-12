@@ -1,0 +1,22 @@
+name: Hosted reviewer acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'acceptance/reviewer-*'
+permissions:
+  contents: read
+concurrency:
+  group: hosted-reviewer-acceptance
+  cancel-in-progress: false
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test deployed application with synthetic accounts
+        run: node scripts/reviewer-acceptance.mjs https://docground-review.onrender.com --run
