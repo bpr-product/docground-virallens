@@ -5,7 +5,7 @@ import { aiPolicy, estimateTokens } from '../core/ai-budget.ts';
 import { isFollowup } from './routing.ts';
 
 // Bump whenever prompt, retrieval, verification or interpretation changes.
-export const answerCacheVersion = 'grounded-v3-resources-2026-12-12';
+export const answerCacheVersion = 'grounded-v4-semantic-intent-2026-12-12';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type CacheDocument = {id:string; status:string; active_version_id:string|null; name:string; embedding_model:string|null};
 export type CacheKeys = { exact:string; semantic:string|null };
@@ -19,10 +19,10 @@ export function unitPriceIntent(question:string):string|null {
     return item&&/[a-z]/i.test(item)&&/\d/.test(item)?item:null;
 }
 function scopeKey(scope:string[]|null){return scope===null?null:[...scope].sort();}
-export function answerKeys(question:string,revision:string,originalScope:string[]|null,effectiveScope:string[]|null,documents:CacheDocument[],models:{embedding:string;generation:string},hasContext:boolean):CacheKeys|null {
+export function answerKeys(question:string,revision:string,originalScope:string[]|null,effectiveScope:string[]|null,documents:CacheDocument[],models:{embedding:string;generation:string},hasContext:boolean,interpretation=''):CacheKeys|null {
     if(hasContext||isFollowup(question))return null;
     const state=documents.map(d=>[d.id,d.active_version_id,d.status,d.name,d.embedding_model]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])));
-    const identity=[answerCacheVersion,revision,scopeKey(originalScope),scopeKey(effectiveScope),state,models.embedding,models.generation];
+    const identity=[answerCacheVersion,revision,scopeKey(originalScope),scopeKey(effectiveScope),state,models.embedding,models.generation,interpretation];
     const intent=unitPriceIntent(question);
     return {exact:hash([...identity,'exact',question]),semantic:intent?hash([...identity,'unit-price',intent]):null};
 }
