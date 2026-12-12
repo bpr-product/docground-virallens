@@ -2,7 +2,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {answerKeys,queryEmbeddingKey,unitPriceIntent,copyCachedAnswer,reusableAnswer,validVector,boundEvidence} from '../packages/rag/cache-keys.ts';
 import {answerFromEvidence,deduplicateClaims} from '../packages/rag/answering.ts';
-import {groundedDirectPrice,groundedUnitCost,verifiedUnitPrice} from '../packages/rag/grounded-cost.ts';
+import {groundedDirectPrice,groundedUnitCost,verifiedUnitPrice,quantityQuestion} from '../packages/rag/grounded-cost.ts';
+import {structuredRateTarget,structuredRateAnswer} from '../packages/rag/structured-rates.ts';
+import {semanticWarning} from '../packages/documents/health.ts';
 import {validateDraft,screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
 import {isApplicationOverride,unsupportedCorpusAbsence} from '../packages/rag/input-guards.ts';
 import {contextualTurn,contextualQuestion,contentScope,type HistoryTurn} from '../packages/rag/routing.ts';
@@ -89,4 +91,28 @@ test('unit rate headers support exact grounded price and quantity without guessi
     assert.equal(unitPriceIntent('What is the current unit price of NB-R240?'),null);
     assert.equal(groundedDirectPrice(question,[{...e,content:e.content.replace('(INR)','')}]),null);
     assert.equal(groundedDirectPrice(question,[e,{...e,id:'E2',content:e.content.replace('1,480','1,580')}]),null);
+});
+
+
+test('structured source rows support current rates and conversational quantities without embeddings',()=>{
+    const source:Evidence={...row,documentName:'Meridian.pdf',content:'Item code: MC-R260\nMaterial description: Sensor bracket\nUnit: Piece\nUnit rate (INR): 2,480'};
+    const doc={id:source.documentId,name:source.documentName,versionId:source.versionId,status:'partial',warnings:[semanticWarning]};
+    const question='what is the current unit price of mc-r260 ?';
+    const target=structuredRateTarget(question,[doc],[])!;
+    assert.ok(target);
+    const price=structuredRateAnswer(question,target,[source])!;
+    assert.equal(price.claims[0]?.text,'MC-R260 costs 2,480 INR per piece.');
+    const previous:HistoryTurn={question,answer:'The current unit price of MC‑R260 is INR\u202f2,480 per piece.',status:'answered',sources:[{documentId:doc.id,versionId:doc.versionId,documentName:doc.name}],citations:price.citations};
+    const followup='How much would 5 of those pieces cost?';
+    const next=structuredRateTarget(followup,[doc],[previous])!;
+    const total=structuredRateAnswer(followup,next,[source])!;
+    assert.match(total.claims[0]!.text,/12,400 INR/);
+    assert.equal(total.citations[0]?.chunkId,source.chunkId);
+    assert.equal(structuredRateTarget(question,[{...doc,warnings:[semanticWarning,'Layout content incomplete']}],[]),undefined);
+    assert.equal(structuredRateTarget(question,[doc,{...doc,id:'other'}],[]),undefined);
+    assert.equal(structuredRateTarget(followup,[{...doc,versionId:'old'}],[previous]),undefined);
+    assert.equal(structuredRateAnswer(question,target,[source,{...source,id:'E2',content:source.content.replace('2,480','3,480')}]),undefined);
+    assert.equal(structuredRateAnswer(question,target,[{...source,extractionMethod:'ocr'}]),undefined);
+    assert.equal(structuredRateAnswer(followup,next,[{...source,chunkId:'different'}]),undefined);
+    for(const q of ['What would 5 pieces of that product cost with tax?','What would 5 pieces of that product cost after discount?','What would 5 pieces and 3 units cost?','How much would 5 pieces of another product cost?'])assert.equal(quantityQuestion(q),null,q);
 });

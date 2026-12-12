@@ -143,6 +143,35 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
             });
             await forUser(users[1]!,async(tx,ws)=>assert.deepEqual(await retrieve(tx,ws,null,'RF-240 price',null),[]));
         });
+        await t.test('actual chat returns cited rates and quantities from native text despite absent vectors',async()=>{
+            const {ask}=await import('../../packages/rag/conversations.ts');
+            const {semanticWarning}=await import('../../packages/documents/health.ts');
+            const {activeModels}=await import('../../packages/providers/ai.ts');
+            await forUser(users[0]!,async(tx,ws)=>{
+                await lockWorkspace(tx,ws);
+                await tx.query("UPDATE docground.documents SET status='partial' WHERE id=$1",[doc]);
+                await tx.query("UPDATE docground.versions SET status='partial',embedding_model=$2,warnings=$3 WHERE id=$1",[version,activeModels.embedding,JSON.stringify([semanticWarning])]);
+                await tx.query("UPDATE docground.chunks SET source=jsonb_build_object('method','pdf_text'),embedding=NULL WHERE id=$1",[chunk]);
+            });
+            const before=Number((await meter('cloudflare'))?.calls??0);
+            try{
+                const rate=await ask(users[0]!,conversation,'What is the current unit price of rf-240 ?',randomUUID());
+                assert.equal(rate.answer.status,'answered');
+                assert.equal(rate.answer.claims[0]?.text,'RF-240 costs 1,450 INR per sheet.');
+                assert.equal(rate.answer.citations[0]?.chunkId,chunk);
+                const cost=await ask(users[0]!,conversation,'What would 10 sheets of that product cost ?',randomUUID());
+                assert.equal(cost.answer.status,'answered');
+                assert.match(cost.answer.claims[0]!.text,/14,500 INR/);
+                assert.equal(cost.answer.citations[0]?.versionId,version);
+                assert.equal(Number((await meter('cloudflare'))?.calls??0),before);
+                await assert.rejects(ask(users[1]!,conversation,'What is the current unit price of RF-240?',randomUUID()),expected('NOT_FOUND'));
+            }finally{
+                await forUser(users[0]!,async(tx)=>{
+                    await tx.query("UPDATE docground.documents SET status='ready' WHERE id=$1",[doc]);
+                    await tx.query("UPDATE docground.versions SET status='ready',warnings='[]' WHERE id=$1",[version]);
+                });
+            }
+        });
         await t.test('repair queues one current version, preserves original access and fills only missing embeddings',async()=>{
             const {retryIndex,getDocument,authorizedFile}=await import('../../packages/documents/lifecycle.ts');
             const {repairPartialIndex,claimJob}=await import('../../packages/documents/jobs.ts');

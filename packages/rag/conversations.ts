@@ -9,7 +9,8 @@ import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, prop
 import { abstain, coverageMode, screenEvidence } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
-import { retrieve, retrieveDiscovery } from './retrieval.ts';
+import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence } from './retrieval.ts';
+import { structuredRateTarget,structuredRateAnswer } from './structured-rates.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, documentSummaryScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn, Route } from './routing.ts';
 import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute, referenceHistory } from './intent.ts';
@@ -66,7 +67,8 @@ async function scopeState(tx: Tx, scope: string[] | null) { const { rows } = awa
     status: string;
     active_version_id: string | null;
     embedding_model: string | null;
-}>(`SELECT d.id,d.name,d.status,d.active_version_id,v.embedding_model FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.status<>'deleting' AND ($1::uuid[] IS NULL OR d.id=ANY($1))`, [scope]); if (scope && rows.length !== scope.length)
+    warnings: string[] | null;
+}>(`SELECT d.id,d.name,d.status,d.active_version_id,v.embedding_model,v.warnings FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.status<>'deleting' AND ($1::uuid[] IS NULL OR d.id=ANY($1))`, [scope]); if (scope && rows.length !== scope.length)
     throw conflict('A selected document is no longer available. Start a new conversation.'); return rows; }
 const inFlightAnswers = new InFlightAnswers<Message>();
 export function ask(userId: string, id: string, question: string, requestId: string): Promise<Message> {
@@ -100,21 +102,30 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             citations:r.answer.citations.slice(0,12),answer:r.answer.claims.map(claim=>claim.text).join(' ').slice(0,1200),
             sources:(r.answer.subjectSources??[...r.answer.citations,...(r.answer.metadataSources??[])]).filter(s=>docs.some(d=>d.id===s.documentId)).map(({documentId,versionId,documentName})=>({documentId,versionId,documentName})).filter((s,i,all)=>all.findIndex(x=>x.documentId===s.documentId&&x.versionId===s.versionId)===i).slice(0,20),
         }));
-        const accepted=route.kind==='content'&&!unitPriceIntent(question)?await libraryRecords(tx,ws,c.documentIds):[];
-        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,accepted,replies,history};
+        let structured:{answer:Answer;documentId:string;versionId:string}|undefined;
+        if(route.kind==='content'){
+            const target=structuredRateTarget(question,docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id,warnings:d.warnings})),history);
+            if(target?.document.versionId){
+                const rows=await retrieveStructuredRateEvidence(tx,ws,target.document.id,target.document.versionId,target.item);
+                const answer=rows?structuredRateAnswer(question,target,rows):undefined;
+                if(answer)structured={answer,documentId:target.document.id,versionId:target.document.versionId};
+            }
+        }
+        const accepted=route.kind==='content'&&!structured&&!unitPriceIntent(question)?await libraryRecords(tx,ws,c.documentIds):[];
+        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,accepted,replies,history,structured};
     });
     if(snapshot.kind==='existing')return snapshot.existing;
     const documentContext=snapshot.docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id}));
     // A whole-file summary of an already resolved document needs no generated
     // history index. The answer itself still requires fresh PDF evidence.
-    const directSummary=route.kind==='content'?documentSummaryScope(question,documentContext,snapshot.history,snapshot.scope):undefined;
-    const plan=route.kind==='content'&&!directSummary&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
+    const directSummary=route.kind==='content'&&!snapshot.structured?documentSummaryScope(question,documentContext,snapshot.history,snapshot.scope):undefined;
+    const plan=route.kind==='content'&&!snapshot.structured&&!directSummary&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
     if(plan)route=routeFromIntent(plan);
     const reference=plannedReference(plan);
     const chosenHistory=referenceHistory(plan,snapshot.history);
-    const resolution=directSummary??((route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false});
+    const resolution=(snapshot.structured?{scope:[snapshot.structured.documentId],clarify:false}:undefined)??directSummary??((route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false});
     const effectiveScope=resolution.scope;
-    const turn=route.kind==='content'&&!directSummary&&!resolution.clarify?contextualTurn(question,documentContext,chosenHistory.turns,effectiveScope,reference):undefined;
+    const turn=route.kind==='content'&&!snapshot.structured&&!directSummary&&!resolution.clarify?contextualTurn(question,documentContext,chosenHistory.turns,effectiveScope,reference):undefined;
     const selected=snapshot.docs.filter(d=>effectiveScope===null||effectiveScope.includes(d.id));
     if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding))
         throw new AppError(409,'REINDEX_REQUIRED','A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
@@ -126,7 +137,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         partialCount:selected.filter(d=>d.status==='partial').length,
         partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id),
         unavailableCount:selected.filter(d=>!['ready','partial'].includes(d.status)).length};
-    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
+    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,structuredRate:!!snapshot.structured,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
     trace('ask.scope',{conversationId:id,revision:start.revision,selectedDocumentIds:start.scope,effectiveDocumentIds:start.effectiveScope,clarificationRequired:start.clarify,ready:start.ready,partialCount:start.partialCount,unavailableCount:start.unavailableCount,historyCount:start.history.length});
     let answer: Answer = abstain();
     let dependencies: string[] = [];
@@ -144,6 +155,10 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     }
     // Metadata is read and saved atomically below. No embedding or LLM is needed.
     else if (route.kind === 'metadata' || route.kind==='library_query') { /* handled in commit */ }
+    else if(start.structured){
+        answer=start.structured.answer;dependencies=[start.structured.versionId];
+        trace('answer.structured_rate',{claims:answer.claims.length,citations:answer.citations.length});
+    }
     else if (start.clarify) answer = clarifyDocument();
     else if (!start.ready) answer = abstain('There are no searchable documents in this conversation yet. Upload a PDF and wait until processing completes.');
     else {

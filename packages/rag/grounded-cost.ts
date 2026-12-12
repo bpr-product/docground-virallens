@@ -7,6 +7,7 @@ import { unitPriceIntent } from './cache-keys.ts';
 const number='(?:\\d{1,3}(?:,\\d{3})+|\\d{1,12})(?:\\.\\d{1,6})?';
 const currency='(?:INR|USD|EUR|GBP|CAD|AUD|JPY|SGD|AED|Rs\\.?|₹|\\$|€|£)';
 const normalize=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,' ').trim();
+const displayIdentifier=(s:string)=>s.normalize('NFKC').replace(/[\u2010\u2011\u2012\u2013\u2014\u2212]/gu,'-');
 const escape=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 const contains=(text:string,value:string)=>new RegExp(`(?<![\\p{L}\\p{N}_-])${escape(value)}(?![\\p{L}\\p{N}_-])`,'iu').test(text);
 const numeric=(s:string)=>s.replaceAll(',','').replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'');
@@ -38,20 +39,30 @@ function rates(source:Evidence):Rate[] {
 }
 
 function moneyMatches(text:string,rate:Rate):boolean {
-    const prior=text.normalize('NFKC');
+    const prior=displayIdentifier(text);
+    if(/\b(?:not|never|incorrect|instead|no longer)\b/i.test(prior))return false;
     const money=new RegExp(`(?:(${currency})\\s*(${number})|(${number})\\s*(${currency}))`,'giu');
     const amounts=[...prior.matchAll(money)];
     if(amounts.length!==1||numeric(amounts[0]![2]??amounts[0]![3]!)!==numeric(rate.amount)||currencyName(amounts[0]![1]??amounts[0]![4]!)!==rate.currency)return false;
     return contains(prior,rate.item)&&(new RegExp(`\\bper\\s+${escape(rate.unit)}s?\\b`,'i').test(prior)||new RegExp(`/\\s*${escape(rate.unit)}s?\\b`,'i').test(prior));
 }
-function explicitRates(item:string,evidence:Evidence[]){return evidence.flatMap(e=>rates(e).filter(r=>r.item===item).map(rate=>({rate,e})));}
+function explicitRates(item:string,evidence:Evidence[]){return evidence.flatMap(e=>rates(e).filter(r=>r.item.toLowerCase()===item.toLowerCase()).map(rate=>({rate,e})));}
 function equivalent(a:Rate,b:Rate){return numeric(a.amount)===numeric(b.amount)&&a.currency===b.currency&&a.unit===b.unit;}
+/** Treat "current" as a request for the rate listed in the active uploaded
+ * version, not a live market price. Keep the cache intent narrower. */
+export function listedUnitPriceIntent(question:string):string|null {
+    const q=question.trim().replace(/\s+([?!.])$/,'$1').replace(/\s+/g,' ');
+    const ordinary=unitPriceIntent(q);
+    if(ordinary)return ordinary;
+    const item=/^(?:what is|what['’]s) (?:the )?(?:current|listed) unit (?:price|cost|rate) (?:of|for) (?:product |item |part )?([A-Za-z0-9][A-Za-z0-9_-]{1,39})\??$/i.exec(q)?.[1];
+    return item&&/[a-z]/i.test(item)&&/\d/.test(item)?item:null;
+}
 /** A small fast path for a plain unit-price request in one fully searchable
  * selected document. Ambiguous or unsupported formats use verified RAG. */
 export function groundedDirectPrice(question:string,evidence:Evidence[]):AnswerDraft|null {
-    const item=unitPriceIntent(question);if(!item)return null;
+    const item=listedUnitPriceIntent(question);if(!item)return null;
     const matches=explicitRates(item,evidence),first=matches[0];
-    if(!first||matches.some(m=>m.e.documentId!==first.e.documentId||m.e.versionId!==first.e.versionId||!equivalent(m.rate,first.rate)))return null;
+    if(!first||matches.some(m=>m.e.documentId!==first.e.documentId||m.e.versionId!==first.e.versionId||m.rate.item!==first.rate.item||!equivalent(m.rate,first.rate)))return null;
     return {status:'answered',claims:[{text:`${first.rate.item} costs ${first.rate.amount} ${first.rate.currency} per ${first.rate.unit}.`,supports:[{evidenceId:first.e.id,quote:first.rate.quote}]}],explanation:''};
 }
 /** Only an independently verified single-source unit-rate answer with current
@@ -67,17 +78,23 @@ export function verifiedUnitPrice(question:string,answer:Answer,evidence:Evidenc
     const canonical=`${first.rate.item} costs ${first.rate.amount} ${first.rate.currency} per ${first.rate.unit}.`;
     return normalize(answer.claims[0]!.text)===normalize(canonical)&&answer.citations.every(c=>matches.some(m=>m.e.chunkId===c.chunkId&&m.e.documentId===c.documentId&&m.e.versionId===c.versionId&&normalize(c.quote)===normalize(m.rate.quote)));
 }
-function quantityQuestion(question:string):{qty:string;unit:string}|null{
-    const q=question.normalize('NFKC').trim();
-    if(/\b(?:tax|gst|vat|discount|shipping|delivery|waste|markup|margin|convert|compare|difference|or|additional|extra|including|excluding|after|before)\b/i.test(q))return null;
-    const elliptical=new RegExp(`^(?:what about|how about|and)\\s+(${number})\\s+([\\p{L}]+)[?!.]*$`,'iu').exec(q);
-    if(elliptical){const qty=elliptical[1]!;return Number(numeric(qty))>0&&Number(numeric(qty))<=1e9?{qty,unit:unitName(elliptical[2]!)}:null;}
-    if(!/\b(?:price|cost|total|pay)\b/i.test(q)||!/\b(?:that|this|same|it)\b/i.test(q)||/\band\b/i.test(q))return null;
-    const quantities=[...q.matchAll(new RegExp(`(?<![\\p{L}\\p{N}.,-])(${number})\\s+([\\p{L}]+)\\b`,'gu'))];
-    if(quantities.length!==1)return null;
-    const qty=quantities[0]![1]!;
-    if(Number(numeric(qty))<=0||Number(numeric(qty))>1e9||/\d/.test(q.replace(quantities[0]![0],' ')))return null;
-    return {qty,unit:unitName(quantities[0]![2]!)};
+/** Recognize a single quantity of the previously identified item, without
+ * swallowing additional terms, taxes, conversions, dates or other products. */
+export function quantityQuestion(question:string):{qty:string;unit:string}|null{
+    const q=question.normalize('NFKC').trim().replace(/[?!.]+$/,'').trim().replace(/\s+/g,' ');
+    const subject='(?:of\\s+(?:those|these|the same)\\s+)?';
+    const unit='([\\p{L}]+)';
+    const suffix='(?:\\s+of\\s+(?:(?:that|this|the same)\\s+(?:product|item|material|part)|it|that|this|them))?';
+    const amount='('+number+')\\s+'+subject+unit+suffix;
+    const variants=[
+        new RegExp('^(?:what about|how about|and)\\s+'+amount+'$','iu'),
+        new RegExp('^(?:what (?:would|will)|how much (?:would|will|does|do))\\s+(?:be\\s+)?'+amount+'(?:\\s+cost)?$','iu'),
+        new RegExp('^(?:calculate|compute|give me|tell me)\\s+(?:the\\s+)?(?:total\\s+)?(?:cost|price)\\s+(?:of|for)\\s+'+amount+'$','iu')
+    ];
+    const match=variants.map(v=>v.exec(q)).find(Boolean);
+    if(!match)return null;
+    const qty=match[1]!;
+    return Number(numeric(qty))>0&&Number(numeric(qty))<=1e9?{qty,unit:unitName(match[2]!)}:null;
 }
 function priorCalculationMatches(previous:HistoryTurn,rate:Rate):boolean{
     const prior=quantityQuestion(previous.question);if(!prior||(prior.unit!=='unit'&&prior.unit!==rate.unit))return false;
@@ -97,7 +114,7 @@ export function groundedUnitCost(question:string,previous:HistoryTurn|undefined,
     const allRates=matching.flatMap(e=>rates(e).map(rate=>({rate,e})));
     const eligible=allRates.filter(({rate,e})=>{
         if(!previous.citations!.some(c=>c.chunkId===e.chunkId&&c.documentId===e.documentId&&c.versionId===e.versionId&&normalize(e.content).includes(normalize(c.quote))))return false;
-        const unitPrice=/\b(?:price|cost|rate)\b/i.test(previous.question)&&contains(previous.question,rate.item)&&moneyMatches(previous.answer,rate);
+        const unitPrice=/\b(?:price|cost|rate)\b/i.test(previous.question)&&contains(displayIdentifier(previous.question),rate.item)&&moneyMatches(previous.answer,rate);
         return unitPrice||priorCalculationMatches(previous,rate);
     });
     if(!eligible.length)return null;

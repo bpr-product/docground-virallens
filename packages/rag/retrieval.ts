@@ -11,6 +11,14 @@ type Hit = Omit<Evidence, 'id'> & {
     lexicalRank?: number;
 };
 const source = `SELECT c.id,c.id AS "chunkId",d.id AS "documentId",v.id AS "versionId",d.name AS "documentName",c.page_number AS "pageNumber",c.content,c.kind,c.ordinal,c.source->>'method' AS "extractionMethod" FROM docground.chunks c JOIN docground.versions v ON v.workspace_id=c.workspace_id AND v.id=c.version_id JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id AND d.active_version_id=v.id WHERE c.workspace_id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND v.embedding_model=$3 AND (c.embedding IS NULL OR vector_dims(c.embedding)=$4) AND ($2::uuid[] IS NULL OR d.id=ANY($2))`;
+/** Read all exact matching chunks in the resolved current document, not a
+ * vector top-k. If the bound is exceeded do not hide possible conflicts. */
+export async function retrieveStructuredRateEvidence(tx:Tx,workspaceId:string,documentId:string,versionId:string,item:string):Promise<Evidence[]|null>{
+    if(!/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/.test(item)||!/[a-z]/i.test(item)||!/\d/.test(item))return null;
+    const result=await tx.query<Hit>(source+' AND v.id=$5 AND c.content ~* $6 ORDER BY c.ordinal,c.id LIMIT 65',[workspaceId,[documentId],activeModels.embedding,activeModels.dimensions,versionId,'\\m'+item+'\\M']);
+    if(result.rows.length>64)return null;
+    return result.rows.map((row,i)=>({...row,id:'E'+(i+1)}));
+}
 export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[]|null, originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = [], plannedMode:'document'|'page'|null=null): Promise<Evidence[]> {
     const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions];
     const mode=coverageMode(originalQuery,searchableCount)??plannedMode;
