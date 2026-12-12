@@ -155,3 +155,80 @@ test('flat repair only targets short direct facts, not comparison, calculation o
     assert.equal(isSingleFactQuestion('How many days of annual leave?'),true);
     for(const q of ['What is the price and warranty?', 'What is the total cost for 4 units?', 'What is the architecture?', 'Compare the prices', 'What is the price?\nResolved retrieval context: product ALPHA', 'What is the difference between the two prices?']) assert.equal(isSingleFactQuestion(q),false,q);
 });
+
+// Regression: the native provider returned empty verdict arrays for both attempts
+// on the valid-citation, two-claim hosted calculation. A malformed output is not
+// a semantic rejection, but it must never be treated as approval.
+test('flat review requires a verdict for each server-assigned claim key', async () => {
+    const { reviewWithVerdicts } = await import('../packages/rag/review.ts');
+    let calls = 0;
+    const result = await reviewWithVerdicts(supported, evidence, 'Explain the architecture', async input => {
+        calls++;
+        assert.deepEqual(input.claims.map(c => c.verdictKey), ['claim_1', 'claim_2']);
+        assert.equal(input.sources[0]!.documentName, 'Architecture.pdf');
+        return { claim_1: 'supported', claim_2: 'unsupported' };
+    });
+    assert.deepEqual(result, [true, false]);
+    assert.equal(calls, 1); // negative verdict is never retried
+});
+test('malformed batch review recovers with bounded individual verdicts', async () => {
+    const { reviewWithVerdicts } = await import('../packages/rag/review.ts');
+    let calls = 0;
+    const result = await reviewWithVerdicts(supported, evidence, 'Explain the architecture', async input => {
+        calls++;
+        if (calls === 1) return { checks: [] }; // actual failure shape
+        assert.equal(input.claims.length, 1);
+        assert.equal(input.sources.length, 1);
+        const k = input.claims[0]!.verdictKey;
+        return { [k]: 'supported' };
+    });
+    assert.deepEqual(result, [true, true]);
+    assert.equal(calls, 3);
+});
+test('missing, extra, boolean, invented and persistently empty verdicts fail closed', async () => {
+    const { reviewWithVerdicts } = await import('../packages/rag/review.ts');
+    for (const output of [{}, [], { claim_1: true }, { claim_1: 'supported', claim_99: 'supported' }, { claim_1: 'maybe' }]) {
+        const result = await reviewWithVerdicts({ ...supported, claims: [supported.claims[0]!] }, evidence, 'What does the API use?', async () => output);
+        assert.deepEqual(result, [false]);
+    }
+    let calls = 0;
+    const many = { ...supported, claims: [...supported.claims, ...supported.claims] };
+    assert.deepEqual(await reviewWithVerdicts(many, evidence, 'Explain the architecture', async () => { calls++; return {}; }), [false, false, false, false]);
+    assert.equal(calls, 1);
+});
+test('review retries invalid provider format but propagates quota and auth failures', async () => {
+    const { reviewWithVerdicts } = await import('../packages/rag/review.ts');
+    const { AppError } = await import('../packages/core/errors.ts');
+    let calls = 0;
+    const one = { ...supported, claims: [supported.claims[0]!] };
+    assert.deepEqual(await reviewWithVerdicts(one, evidence, 'What does the API use?', async () => {
+        if (++calls === 1) throw new AppError(503, 'AI_INVALID_RESPONSE', 'Invalid response');
+        return { claim_1: 'supported' };
+    }), [true]);
+    for (const code of ['AI_QUOTA_EXHAUSTED', 'AI_AUTHORIZATION_FAILED']) {
+        await assert.rejects(reviewWithVerdicts(one, evidence, 'What does the API use?', async () => { throw new AppError(503, code, 'Unavailable'); }), (error: unknown) => error instanceof AppError && error.code === code);
+    }
+});
+test('review never sends an unknown source or accepts missing supports', async () => {
+    const { reviewWithVerdicts } = await import('../packages/rag/review.ts');
+    for (const supports of [[], [{ evidenceId: 'E999', quote: 'fake' }]]) {
+        const one = { ...supported, claims: [{ text: 'Fake', supports }] };
+        assert.deepEqual(await reviewWithVerdicts(one, evidence, 'What does the API use?', async () => { throw Error('must not call provider'); }), [false]);
+    }
+});
+test('cited calculation survives empty batch response without weakening quote or arithmetic checks', async () => {
+    const { reviewWithVerdicts } = await import('../packages/rag/review.ts');
+    const priceEvidence = [{ ...evidence[0]!, content: 'A unit costs 125 INR.' }];
+    const draft: AnswerDraft = { status: 'answered', explanation: '', claims: [
+        { text: 'The unit price is 125 INR.', supports: [{ evidenceId: 'E1', quote: 'A unit costs 125 INR.' }] },
+        { text: '4 × 125 = 500 INR.', supports: [{ evidenceId: 'E1', quote: 'A unit costs 125 INR.' }] },
+    ] };
+    const result = await answerFromEvidence('Calculate the total cost for 4 units', priceEvidence, {
+        draft: async () => draft,
+        verify: async (d, e, q) => (await reviewWithVerdicts(d, e, q, async input => input.claims.length > 1 ? { checks: [] } : { [input.claims[0]!.verdictKey]: 'supported' })).every(Boolean),
+    });
+    assert.equal(result.stage, 'verified');
+    assert.equal(result.answer.status, 'answered');
+    assert.match(result.answer.claims[1]!.text, /500 INR/);
+    assert.equal(result.answer.citations.length, 2);
+});
