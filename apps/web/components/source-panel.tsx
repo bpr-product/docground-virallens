@@ -11,12 +11,13 @@ export type Selection = {
     type: 'document';
     document: DocumentItem;
 };
-export function SourcePanel({ selection, onClose }: {
+export function SourcePanel({ selection, onClose, workspaceId }: {
+    workspaceId: string;
     selection: Selection;
     onClose: () => void;
 }) {
     const citation = selection.type === 'citation' ? selection.citation : null;
-    const query = useQuery({ queryKey: ['citation', selection.type === 'citation' ? selection.messageId : '', citation?.id], queryFn: ({ signal }) => api<Source>(`/messages/${selection.type === 'citation' ? selection.messageId : ''}/citations/${citation?.id}`, { signal }), enabled: !!citation, retry: false });
+    const query = useQuery({ queryKey: ['citation', workspaceId, selection.type === 'citation' ? selection.messageId : '', citation?.id], queryFn: ({ signal }) => api<Source>(`/messages/${selection.type === 'citation' ? selection.messageId : ''}/citations/${citation?.id}`, { signal }), enabled: !!citation, retry: false });
     const source = query.data;
     const doc = selection.type === 'document' ? selection.document : null;
     const url = source ? fileUrl(source.documentId, source.versionId, source.pageNumber) : doc?.activeVersionId ? fileUrl(doc.id, doc.activeVersionId) : null;

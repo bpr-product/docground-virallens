@@ -64,7 +64,7 @@ function align(row: Row, header: Cell[], tolerance: number): (Cell | undefined)[
         if (!best || best.i <= previous || (possible[1] && possible[1].distance - best.distance < tolerance * .25)) return;
         cells[best.i] = cell; previous = best.i;
     }
-    return cells.filter(Boolean).length >= 2 ? cells : undefined;
+    return cells.some(Boolean) ? cells : undefined;
 }
 
 function polygon(words: Word[], page: PositionedPage): number[] {
@@ -73,11 +73,8 @@ function polygon(words: Word[], page: PositionedPage): number[] {
     return [left, top, r, top, r, bottom, left, bottom].map(v => Math.min(1, Math.max(0, v)));
 }
 
-/**
- * Conservative simple-table recovery: require repeated aligned rows and a plausible
- * textual header with a numeric data column. Never infer missing semantic headers.
- * Ambiguous layouts remain reading-order text, not fabricated header/value pairs.
- */
+/** Recover table rows from repeated aligned columns. For wrapped text, use the
+ * first-column row anchors and attach only unambiguous nearby continuations. */
 export function blocksFromPage(page: PositionedPage, pageNumber: number, method: ExtractionMethod): { blocks: Block[]; ambiguous: boolean } {
     const blocks: Block[] = [];
     if (!page.words.length) return { blocks, ambiguous: false };
@@ -88,31 +85,54 @@ export function blocksFromPage(page: PositionedPage, pageNumber: number, method:
     let table = 0, ambiguous = false;
     for (let i = 0; i < rows.length; i++) {
         const header = rows[i]!;
-        if (header.cells.length < 2 || header.cells.length > 12 || header.cells.some(c => !/\p{L}/u.test(c.text) || numeric(c.text) || c.text.length > 64)) continue;
-        const aligned: { row: Row; cells: (Cell | undefined)[] }[] = [];
+        if (header.cells.length < 2 || header.cells.length > 12 || header.cells.some(c => !/\p{L}/u.test(c.text) || numeric(c.text) || c.text.length > 64 || c.text.split(/\s+/).length > 8)) continue;
+        const aligned: { row: Row; cells: (Cell | undefined)[]; index: number }[] = [];
         for (let j = i + 1; j < rows.length; j++) {
             const row = rows[j]!;
-            if (row.y - rows[j - 1]!.y > height * 3.3) break;
+            // Generously spaced report tables may have 3.5 line-heights between rows.
+            if (row.y - rows[j - 1]!.y > height * 4.8) break;
             const cells = align(row, header.cells, height * 1.5);
-            if (!cells || cells.some(c => (c?.text.length ?? 0) > 150)) break;
-            aligned.push({ row, cells });
+            if (!cells || cells.some(c => (c?.text.length ?? 0) > 200)) break;
+            // A lone first-column item is not a continuation: it is often a heading.
+            if (cells[0] && cells.filter(Boolean).length === 1) break;
+            aligned.push({ row, cells, index: j });
         }
-        if (aligned.length < 2) continue;
-        const numericColumn = header.cells.some((_, col) => aligned.filter(r => r.cells[col] && numeric(r.cells[col]!.text)).length >= Math.max(2, Math.ceil(aligned.length * .75)));
-        const complete = aligned.filter(r => r.cells.every(Boolean)).length;
-        if (!numericColumn || complete < 2) { ambiguous = true; i += aligned.length; continue; }
-        const matrix = [header.cells.map(c => c.text), ...aligned.map(r => r.cells.map(c => c?.text ?? ''))];
-        const extracted = tableBlocks(matrix, pageNumber, table++);
+        const anchors = aligned.filter(r => r.cells[0] && r.cells.filter(Boolean).length >= 2);
+        if (anchors.length < 2) continue;
+        const grouped = anchors.map(a => ({ anchor: a, rows: [a] }));
+        let unresolved = false;
+        for (const continuation of aligned.filter(r => !anchors.includes(r))) {
+            const nearest = grouped.map(g => ({ g, d: Math.abs(g.anchor.row.y - continuation.row.y) })).sort((a,b) => a.d - b.d);
+            const best = nearest[0];
+            if (!best || best.d > height * 1.45 || (nearest[1] && nearest[1].d - best.d < height * .4)) { unresolved = true; break; }
+            best.g.rows.push(continuation);
+        }
+        if (unresolved) { ambiguous = true; continue; }
+        const matrix = [header.cells.map(c => c.text), ...grouped.map(g => header.cells.map((_, col) => g.rows.sort((a,b) => a.row.y - b.row.y).map(r => r.cells[col]?.text ?? '').filter(Boolean).join(' ')))];
+        const data = matrix.slice(1);
+        const complete = data.filter(r => r.every(Boolean)).length;
+        const numericColumn = header.cells.some((_, col) => data.filter(r => numeric(r[col] ?? '')).length >= Math.max(2, Math.ceil(data.length * .75)));
+        // Text-only architecture/permission tables are valid too. Require distinct,
+        // short row keys and clear row spacing; reject parallel narrative columns.
+        const keys = data.map(r => r[0] ?? '');
+        const rowGaps = anchors.slice(1).map((a,k) => a.row.y - anchors[k]!.row.y);
+        const textualTable = complete === data.length && new Set(keys).size === keys.length && keys.every(k => k.length <= 64 && k.split(/\s+/).length <= 6 && !/[.!?;]$/.test(k)) && median(rowGaps) >= height * 1.8;
+        if (complete < 2 || (!numericColumn && !textualTable)) { ambiguous = true; i = aligned.at(-1)!.index; continue; }
+        const previous = rows[i-1];
+        const section = previous?.cells.length === 1 && header.y - previous.y <= height * 5 && previous.cells[0]!.text.length <= 100 ? previous.cells[0]!.text : undefined;
+        const extracted = tableBlocks(matrix, pageNumber, table++, section);
         for (const [k, block] of extracted.entries()) {
-            const row = aligned[k];
-            if (!row) continue;
-            blocks.push({ ...block, source: { ...block.source, ...source(row.row.words), spans: [...source(header.words).spans, ...source(row.row.words).spans] } });
+            const group = grouped[k];
+            if (!group) continue;
+            const words = group.rows.flatMap(r => r.row.words);
+            blocks.push({ ...block, source: { ...block.source, ...source(words), spans: [...source(header.words).spans, ...source(words).spans] } });
         }
         for (const word of [...header.words, ...aligned.flatMap(r => r.row.words)]) consumed.add(word);
-        i += aligned.length;
+        i = aligned.at(-1)!.index;
     }
-    // Unresolved repeated separated cells may be a complex or headerless table.
-    if (rows.filter(r => r.cells.length >= 2 && r.words.some(w => !consumed.has(w))).length >= 2) ambiguous = true;
+    // Isolated running headers/footers do not constitute a failed table.
+    const unresolvedRows = rows.filter(r => r.cells.length >= 2 && r.words.some(w => !consumed.has(w)));
+    if (unresolvedRows.some((r,i) => i > 0 && r.y - unresolvedRows[i-1]!.y <= height * 4.8)) ambiguous = true;
     // Native reading order is preserved for prose and separate text columns.
     const flows = new Map<string, Word[]>();
     for (const word of page.words) {
@@ -126,6 +146,7 @@ export function blocksFromPage(page: PositionedPage, pageNumber: number, method:
         const text = [...lines.values()].map(words => words.map(w => w.text).join(' ')).join('\n');
         if (text.trim()) blocks.push({ kind: 'text', text, pageNumber, source: source(group) });
     }
+    blocks.sort((a,b) => (a.source?.spans?.[0]?.polygon?.[1] ?? 0) - (b.source?.spans?.[0]?.polygon?.[1] ?? 0));
     return { blocks, ambiguous };
 }
 

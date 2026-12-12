@@ -1,0 +1,27 @@
+# Build the single-page Next.js UI once; Express serves it without a Next server.
+# The package-lock.json must be generated on the developer machine and committed.
+FROM node:22-bookworm-slim AS dependencies
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY apps/web/package.json apps/web/package.json
+RUN npm ci --no-audit --no-fund
+FROM dependencies AS build
+COPY apps/web apps/web
+ENV DOCGROUND_STATIC_EXPORT=1 NEXT_TELEMETRY_DISABLED=1
+RUN npm run build -w @docground/web
+
+FROM node:22-bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng tini && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY package.json tsconfig.json ./
+COPY packages packages
+COPY apps/api apps/api
+COPY apps/worker apps/worker
+COPY --from=build /app/apps/web/out ./apps/web/out
+COPY infrastructure/start-render.mjs infrastructure/start-render.mjs
+ENV NODE_ENV=production DOCGROUND_FREE_HOSTING=1 DOCGROUND_SERVE_STATIC=1 DOCGROUND_TRACE_CONTENT=0 AI_PROVIDER=cloudflare STORAGE_PROVIDER=supabase PORT=10000 NEXT_TELEMETRY_DISABLED=1
+USER node
+EXPOSE 10000
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "infrastructure/start-render.mjs"]

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { forUser, lockWorkspace, bumpRevision } from '../database/db.ts';
-import type { Tx } from '../database/db.ts';
+import { invalidateHistory } from '../rag/history.ts';
+import { trace, traced, traceContent } from '../core/trace.ts';
 import { consume } from '../database/usage.ts';
 import { policy } from '../core/policy.ts';
 import { AppError, conflict, invalid, notFound } from '../core/errors.ts';
@@ -28,19 +29,17 @@ export async function getDocument(userId: string, id: string) { return forUser(u
 export async function listVersions(userId: string, id: string) { return forUser(userId, async (tx) => { const { rowCount } = await tx.query('SELECT id FROM docground.documents WHERE id=$1 AND status<>\'deleting\'', [id]); if (!rowCount)
     throw notFound(); const { rows } = await tx.query('SELECT id,number,status,page_count AS "pageCount",warnings,created_at AS "createdAt" FROM docground.versions WHERE document_id=$1 ORDER BY number DESC', [id]); return rows; }); }
 export function validPdf(bytes: Buffer, name: string) { if (bytes.length === 0 || bytes.length > policy.uploadBytes)
-    throw new AppError(413, 'FILE_SIZE', 'Upload a PDF between 1 byte and 50 MB.'); if (!/\.pdf$/i.test(name) || !bytes.subarray(0, 1024).includes(Buffer.from('%PDF-')))
+    throw new AppError(413, 'FILE_SIZE', `Upload a PDF between 1 byte and ${policy.uploadBytes / 1024 / 1024} MB.`); if (!/\.pdf$/i.test(name) || !bytes.subarray(0, 1024).includes(Buffer.from('%PDF-')))
     throw new AppError(415, 'UNSUPPORTED_FILE', 'Only valid PDF files are supported.'); }
 function safeName(name: string) { return name.replace(/[\x00-\x1f\x7f/\\]/g, '_').trim().slice(0, 255) || 'Document.pdf'; }
-export async function invalidateDocument(tx: Tx, documentId: string) {
-    // Remove whole affected chats, including follow-up questions derived from earlier answers.
-    await tx.query(`DELETE FROM docground.conversations c WHERE $1=ANY(c.document_ids) OR EXISTS(SELECT 1 FROM docground.messages m JOIN docground.message_dependencies md ON md.message_id=m.id AND md.workspace_id=m.workspace_id JOIN docground.versions v ON v.id=md.version_id AND v.workspace_id=md.workspace_id WHERE m.conversation_id=c.id AND m.workspace_id=c.workspace_id AND v.document_id=$1)`, [documentId]);
-}
 export async function uploadDocument(userId: string, file: {
     originalname: string;
     buffer: Buffer;
 }, replaceId: string | undefined, requestId: string) {
     const name = safeName(file.originalname);
+    trace('upload.received', { filename: traceContent(name), bytes: file.buffer.length, replacement: Boolean(replaceId), targetDocumentId: replaceId });
     validPdf(file.buffer, name);
+    trace('upload.validated', { bytes: file.buffer.length });
     const checksum = createHash('sha256').update(file.buffer).digest('hex');
     const reservation = await forUser(userId, async (tx, workspaceId) => {
         await lockWorkspace(tx, workspaceId);
@@ -93,10 +92,11 @@ export async function uploadDocument(userId: string, file: {
         await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,available_at) VALUES($1,$2,$3,'expire_upload',now()+($4*interval '1 minute'))`, [workspaceId, documentId, versionId, policy.uploadExpiryMinutes]);
         return { workspaceId, documentId, versionId, key, existing: false };
     });
+    trace('upload.reserved', { documentId: reservation.documentId, versionId: reservation.versionId, idempotent: reservation.existing });
     if (reservation.existing)
         return { documentId: reservation.documentId, versionId: reservation.versionId, status: 'accepted' };
     try {
-        await putFile(reservation.key, file.buffer);
+        await traced('upload.storage_write', { documentId: reservation.documentId, versionId: reservation.versionId, bytes: file.buffer.length }, () => putFile(reservation.key, file.buffer));
     }
     catch {
         // Do not delete the reservation here: a timed-out remote write may still exist. Expiry will reconcile it.
@@ -116,7 +116,7 @@ export async function uploadDocument(userId: string, file: {
             return false;
         if (doc.active_version_id) {
             await tx.query(`UPDATE docground.versions SET status='suspended' WHERE id=$1`, [doc.active_version_id]);
-            await invalidateDocument(tx, reservation.documentId);
+            await invalidateHistory(tx, workspaceId, reservation.documentId, 'replaced');
             await bumpRevision(tx, workspaceId);
         }
         await tx.query(`UPDATE docground.versions SET status='queued' WHERE id=$1`, [reservation.versionId]);
@@ -126,6 +126,7 @@ export async function uploadDocument(userId: string, file: {
     });
     if (!accepted)
         throw conflict('The document changed during upload. The incomplete upload will be removed.');
+    trace('upload.queued', { documentId: reservation.documentId, versionId: reservation.versionId, replacement: Boolean(replaceId) });
     return { documentId: reservation.documentId, versionId: reservation.versionId, status: 'queued' };
 }
 export async function retryDocument(userId: string, id: string) { return forUser(userId, async (tx, workspaceId) => { await lockWorkspace(tx, workspaceId); const { rows: [doc] } = await tx.query<{
@@ -152,7 +153,7 @@ export async function deleteDocument(userId: string, id: string) { return forUse
     status: string;
 }>(`SELECT status FROM docground.documents WHERE id=$1`, [id]); if (!doc)
     throw notFound(); if (doc.status !== 'deleting') {
-    await invalidateDocument(tx, id);
+    await invalidateHistory(tx, workspaceId, id, 'deleted');
     await tx.query(`UPDATE docground.documents SET status='deleting',active_version_id=NULL,pending_version_id=NULL,updated_at=now() WHERE id=$1`, [id]);
     await tx.query(`UPDATE docground.jobs SET status='cancelled',lease_token=NULL,lease_until=NULL WHERE document_id=$1 AND kind='ingest' AND status IN ('queued','running')`, [id]);
     await bumpRevision(tx, workspaceId);

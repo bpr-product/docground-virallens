@@ -1,8 +1,9 @@
 import pg from 'pg';
 import type { PoolClient } from 'pg';
+import { freeHosting } from '../core/policy.ts';
 import { config } from '../core/config.ts';
 import { notFound } from '../core/errors.ts';
-export const pool = new pg.Pool({ connectionString: config.DATABASE_URL, max: 10, connectionTimeoutMillis: 10000, idleTimeoutMillis: 30000 });
+export const pool = new pg.Pool({ connectionString: config.DATABASE_URL, max: freeHosting ? 4 : 10, connectionTimeoutMillis: 10000, idleTimeoutMillis: 30000 });
 pool.on('error', () => console.error('Database idle connection failed'));
 export type Tx = PoolClient;
 export async function transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {

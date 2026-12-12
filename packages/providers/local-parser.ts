@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { AppError, invalid } from '../core/errors.ts';
+import { trace, traced } from '../core/trace.ts';
 import { policy } from '../core/policy.ts';
 import { blocksFromPage, ocrQuality, readPositionedPages } from '../documents/layout.ts';
 import type { PositionedPage } from '../documents/layout.ts';
 import type { ParsedDocument } from '../documents/content.ts';
 
+export const LOCAL_PARSER_VERSION = 'poppler-tesseract-v2';
 const exec = promisify(execFile);
 const native = ['pdfinfo', 'pdftotext', 'pdftoppm', 'pdfimages', 'tesseract'] as const;
 type Command = typeof native[number];
@@ -42,6 +44,7 @@ export async function withPdf<T>(bytes: Buffer, signal: AbortSignal, fn: (file: 
         if (/^Encrypted:\s+yes\b/im.test(info)) throw invalid('Remove password protection before uploading.', 'PDF_ENCRYPTED');
         const pageCount = Number(info.match(/^Pages:\s+(\d+)\s*$/m)?.[1]);
         if (!Number.isSafeInteger(pageCount) || pageCount < 1 || pageCount > policy.maxPages) throw invalid(`Upload a PDF with 1–${policy.maxPages} pages.`, 'PAGE_LIMIT');
+        trace('parser.pdf_validated', { pageCount, bytes: bytes.length });
         return await fn(file, dir, pageCount);
     } finally { await rm(dir, { recursive: true, force: true }); }
 }
@@ -90,8 +93,9 @@ export async function parseLocalFile(file: string, dir: string, pageCount: numbe
             let selected = nativePage, method: 'pdf_text' | 'ocr' = 'pdf_text';
             const substantialRaster = !!nativePage && (rasterAreas.get(page) ?? 0) / (nativePage.width * nativePage.height) >= .25;
             if (needsOcr(nativePage) || substantialRaster) {
+                trace('parser.ocr_requested', { page, nativeWords: nativePage?.words.length ?? 0, substantialRaster });
                 try {
-                    const recognized = await recognize(file, dir, page, signal);
+                    const recognized = await traced('parser.ocr', { page }, () => recognize(file, dir, page, signal));
                     if ((recognized?.words.length ?? 0) > 25000) throw invalid('A page exceeds the extraction word limit.', 'PARSER_LIMIT');
                     if (recognized && ocrQuality(recognized.words) && (!nativePage?.words.length || nativePage.words.some(w => /\uFFFD/.test(w.text)) || recognized.words.length >= Math.max(8, nativePage.words.length + Math.max(5, Math.ceil(nativePage.words.length * .35))))) {
                         selected = recognized; method = 'ocr'; ocrPages.push(page);
@@ -106,6 +110,7 @@ export async function parseLocalFile(file: string, dir: string, pageCount: numbe
             }
             if (!selected?.words.length) { unreadable.push(page); continue; }
             const result = blocksFromPage(selected, page, method);
+            trace('parser.page', { page, method, words: selected.words.length, textBlocks: result.blocks.filter(b => b.kind === 'text').length, tableRows: result.blocks.filter(b => b.kind === 'table').length, ambiguous: result.ambiguous });
             blocks.push(...result.blocks);
             if (result.ambiguous) uncertain.push(page);
             if (blocks.length > policy.maxChunks * 2) throw invalid('This document exceeds the extraction block limit.', 'PARSER_LIMIT');
@@ -115,7 +120,7 @@ export async function parseLocalFile(file: string, dir: string, pageCount: numbe
     if (unreadable.length) warnings.push(`No reliable text extracted on page(s) ${pagesLabel(unreadable)}. These pages are not searchable.`);
     if (uncertain.length) warnings.push(`Some layout or OCR content on page(s) ${pagesLabel(uncertain)} may be incomplete. Verify the original PDF.`);
     if (ocrPages.length) warnings.push(`Local OCR used on page(s) ${pagesLabel(ocrPages)}. Verify recognized text against the original.`);
-    return { pageCount, parser: 'poppler-tesseract-v1', blocks, warnings };
+    return { pageCount, parser: LOCAL_PARSER_VERSION, blocks, warnings };
 }
 
 export function parseLocalPdf(bytes: Buffer, signal: AbortSignal = AbortSignal.timeout(policy.parserTimeoutMs)) {

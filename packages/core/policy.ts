@@ -1,11 +1,11 @@
 /** Product limits, not deployment secrets. Tune from measured usage and fixtures. */
+export const freeHosting = process.env.DOCGROUND_FREE_HOSTING === '1';
 export const policy = Object.freeze({
-    uploadBytes: 50 * 1024 * 1024, maxPages: 500, maxDocuments: 100,
-    workspaceBytes: 1024 * 1024 * 1024, questionChars: 4000, maxScope: 100,
-    answerRequestsPerHour: 60, uploadRequestsPerHour: 20,
-    embeddingDimensions: 1536, embeddingModel: 'text-embedding-3-small',
-    generationModel: 'gpt-4.1-mini', chunkChars: 2400, overlapChars: 240,
-    maxChunks: 10000, candidatesPerSearch: 35, evidenceChars: 36000,
+    uploadBytes: (freeHosting ? 25 : 50) * 1024 * 1024, maxPages: freeHosting ? 200 : 500, maxDocuments: freeHosting ? 20 : 100,
+    workspaceBytes: (freeHosting ? 100 : 1024) * 1024 * 1024, questionChars: 4000, maxScope: 100,
+    answerRequestsPerHour: freeHosting ? 20 : 60, uploadRequestsPerHour: freeHosting ? 6 : 20,
+    chunkChars: 2400, overlapChars: 240,
+    maxChunks: freeHosting ? 2500 : 10000, candidatesPerSearch: 35, evidenceChars: 24000,
     maxAttempts: 4, leaseSeconds: 90, uploadExpiryMinutes: 30,
     providerTimeoutMs: 45000, parserTimeoutMs: 15 * 60000,
 });

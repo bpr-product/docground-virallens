@@ -9,3 +9,9 @@ coverage/
 playwright-report/
 test-results/
 .DS_Store
+
+apps/web/out/
+!.env.render.example
+*.bundle
+*.zip
+.env.render.upload

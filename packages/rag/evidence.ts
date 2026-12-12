@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { trace } from '../core/trace.ts';
 import type { Answer, AnswerDraft, Citation } from '../core/contracts.ts';
 export type Evidence = {
     id: string;
@@ -20,20 +21,17 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
         return abstain();
     if (draft.status === 'clarification_required')
         return { status: 'clarification_required', claims: [], citations: [], explanation: 'Please make your question more specific or identify the document you mean.' };
-    if (!draft.claims.length || draft.claims.length > 12)
-        return abstain();
+    if (!draft.claims.length || draft.claims.length > 12) { trace('answer.citation_rejected', { reason: 'claim_count', count: draft.claims.length }); return abstain(); }
     const map = new Map(evidence.map(e => [e.id, e]));
     const claims: Answer['claims'] = [];
     const citations: Citation[] = [];
     for (const [claimIndex, claim] of draft.claims.entries()) {
-        if (!claim.text.trim() || claim.text.length > 2200 || !claim.supports.length || claim.supports.length > 6)
-            return abstain();
+        if (!claim.text.trim() || claim.text.length > 2200 || !claim.supports.length || claim.supports.length > 6) { trace('answer.citation_rejected', { reason: 'invalid_claim_shape', claimIndex }); return abstain(); }
         const citationIds: string[] = [];
         for (const support of claim.supports) {
             const source = map.get(support.evidenceId);
             const quote = normalized(support.quote);
-            if (!source || quote.length < 5 || quote.length > 1200 || !normalized(source.content).includes(quote))
-                return abstain();
+            if (!source || quote.length < 5 || quote.length > 1200 || !normalized(source.content).includes(quote)) { trace('answer.citation_rejected', { reason: !source ? 'unknown_evidence_id' : quote.length < 5 || quote.length > 1200 ? 'quote_length' : 'quote_not_in_source', claimIndex, evidenceId: source?.id }); return abstain(); }
             const id = randomUUID();
             citations.push({ id, chunkId: source.chunkId, documentId: source.documentId, versionId: source.versionId, documentName: source.documentName, pageNumber: source.pageNumber, quote, claimIndex, ...(source.extractionMethod ? { extractionMethod: source.extractionMethod } : {}) });
             citationIds.push(id);
@@ -72,3 +70,50 @@ export function selectEvidence(rows: Omit<Evidence, 'id'>[], budget: number): Ev
     result.push({ ...row, id: `E${result.length + 1}` });
 } return result; }
 export function lexicalQuery(question: string) { const stop = new Set(['what', 'which', 'the', 'is', 'are', 'a', 'an', 'in', 'on', 'of', 'to', 'and', 'or', 'for', 'my', 'me', 'how', 'does', 'do', 'can', 'i', 'it', 'with']); const words = [...new Set((question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => !stop.has(w)))]; return words.slice(0, 24).join(' OR '); }
+
+/** Protect high-ranking direct hits from being displaced by neighbor expansion. */
+export function prioritizeHits<T extends { id: string; versionId: string; ordinal: number }>(ranked: T[], neighbors: T[], seedCount = 8): T[] {
+    const seeds = ranked.slice(0, seedCount);
+    const ordered: T[] = [...seeds];
+    const seen = new Set(seeds.map(hit => hit.id));
+    for (const seed of seeds) {
+        for (const near of neighbors.filter(n => n.versionId === seed.versionId && Math.abs(n.ordinal - seed.ordinal) <= 1)) {
+            if (!seen.has(near.id)) { seen.add(near.id); ordered.push(near); }
+        }
+    }
+    for (const hit of ranked.slice(seedCount)) {
+        if (!seen.has(hit.id)) { seen.add(hit.id); ordered.push(hit); }
+    }
+    return ordered;
+}
+
+/** Exact compound identifiers must stay intact (RF-240 is not RF-2400 or RF-210). */
+export function identifierPatterns(question: string): string[] {
+    const values = [...new Set(question.match(/[a-z0-9]+(?:[-_/][a-z0-9]+)+/gi) ?? [])];
+    return values.filter(v => /[a-z]/i.test(v) && /[0-9]/.test(v)).slice(0, 8).map(v => `\\m${v}\\M`);
+}
+export function prioritizeExact<T extends { id: string }>(exact: T[], ranked: T[]): T[] {
+    const ids = new Set<string>();
+    return [...exact, ...ranked].filter(v => { if (ids.has(v.id)) return false; ids.add(v.id); return true; });
+}
+/** Only referential questions need an extra model call; self-contained questions are unchanged. */
+export function needsQuestionContext(question: string): boolean {
+    return /\b(?:it|its|they|their|them|this|that|these|those|previous|above|same|former|latter)\b/i.test(question) || /^(?:and |what about |how about |why\b|how so\b)/i.test(question.trim());
+}
+
+/** Fair, bounded discovery sampling: each candidate document gets a first excerpt,
+ * then additional evidence in rounds. No synthetic merged text is cited. */
+export function selectDiscoveryEvidence<T extends Omit<Evidence,'id'>>(rows: T[], budget: number): Evidence[] {
+    const grouped = new Map<string,T[]>();
+    for (const row of rows) {
+        const group = grouped.get(row.documentId) ?? [];
+        group.push(row);
+        grouped.set(row.documentId, group);
+    }
+    const ordered: T[] = [];
+    const groups = [...grouped.values()];
+    for (let i=0; i<Math.max(0,...groups.map(g=>g.length)); i++) {
+        for (const group of groups) if (group[i]) ordered.push(group[i]!);
+    }
+    return selectEvidence(ordered.map(row=>({...row,content:row.content.slice(0,1000)})),budget);
+}

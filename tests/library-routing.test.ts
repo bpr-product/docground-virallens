@@ -1,0 +1,91 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {routeQuestion, resolveDocument, referencedScope, contentScope, metadataAnswer, guidanceFor, type LibraryRow, type HistoryTurn} from '../packages/rag/routing.ts';
+import {discover} from '../packages/rag/discovery.ts';
+import {selectDiscoveryEvidence, type Evidence} from '../packages/rag/evidence.ts';
+const row = (id: string, name: string, status = 'ready'): LibraryRow => ({id,name,status,versionId:`v-${id}`,versionNumber:1,pageCount:11,byteSize:'1234',firstUploadedAt:'2026-12-11T15:45:06.991Z',versionUploadedAt:'2026-12-11T15:45:06.991Z'});
+const roof = row('roof','73948146.pdf','partial'), other = row('other','handbook.pdf'), failed=row('failed','assignment.pdf','failed');
+const docs=[roof,other,failed];
+const history: HistoryTurn[]=[{question:'What is the address?',answer:'A property address.',sources:[{documentId:roof.id,versionId:roof.versionId!,documentName:roof.name}]}];
+test('application metadata does not intercept report creation dates or content facts',()=>{
+    assert.deepEqual(routeQuestion('when did i upload that ?'),{kind:'metadata',field:'uploaded'});
+    assert.deepEqual(routeQuestion('When was that report created?'),{kind:'content'});
+    assert.deepEqual(routeQuestion('What is the maximum PDF upload size in RidgeLine?'),{kind:'content'});
+    assert.deepEqual(routeQuestion('What is the price of RF-240?'),{kind:'content'});
+    assert.deepEqual(routeQuestion('When did I upload the latest version of 73948146.pdf?'),{kind:'metadata',field:'version_uploaded'});
+});
+test('inventory counts, topical discovery and citation navigation are distinct',()=>{
+    assert.deepEqual(routeQuestion('How many documents do I have?'),{kind:'metadata',field:'count'});
+    assert.deepEqual(routeQuestion('List my uploaded documents'),{kind:'metadata',field:'list'});
+    assert.deepEqual(routeQuestion('how many documents I have realted to property mesauremnet'),{kind:'discovery',topic:'property mesauremnet'});
+    assert.deepEqual(routeQuestion('How many property measurement reports have I uploaded?'),{kind:'discovery',topic:'property measurement'});
+    assert.deepEqual(routeQuestion('Open the supporting citations.'),{kind:'guidance'});
+    assert.equal(guidanceFor('Open the supporting citations.').status,'guidance');
+});
+test('document resolution requires an eligible current reference and respects scope',()=>{
+    assert.equal(resolveDocument('When did I upload that?',docs,history,null)?.id,roof.id);
+    assert.equal(resolveDocument('When did I upload handbook.pdf?',docs,history,null)?.id,other.id);
+    assert.equal(resolveDocument('When did I upload unknown.pdf?',docs,history,null),undefined);
+    assert.equal(resolveDocument('When did I upload that?',docs,[{...history[0]!,sources:[{...history[0]!.sources[0]!,versionId:'old'}]}],null),undefined);
+    assert.equal(resolveDocument('When did I upload that?',docs,history,[other.id])?.id,other.id);
+    assert.equal(resolveDocument('When did I upload that?',docs,[],null),undefined);
+    assert.equal(resolveDocument('When did I upload that?',docs,[{...history[0]!,sources:[...history[0]!.sources,{documentId:other.id,versionId:other.versionId!,documentName:other.name}]}],null),undefined);
+});
+test('explicit referential follow-ups can narrow retrieval but comparisons cannot',()=>{
+    assert.deepEqual(referencedScope('What is that property address?',docs,history,null),[roof.id]);
+    assert.equal(referencedScope('Compare that property with other documents',docs,history,null),null);
+    assert.equal(referencedScope('What is the price of RF-240?',docs,history,null),null);
+    assert.equal(referencedScope('What does that report and handbook.pdf say?',docs,history,null),null);
+});
+test('metadata answer uses accepted timestamp and retains version dependencies without PDF citations',()=>{
+    const result=metadataAnswer('uploaded',docs,roof.id);
+    assert.equal(result.status,'metadata');
+    assert.match(result.claims[0]!.text,/2026-12-11T15:45:06.991Z/);
+    assert.equal(result.metadataSources?.[0]?.versionId,roof.versionId);
+    assert.equal(result.citations.length,0);
+    assert.equal(metadataAnswer('uploaded',docs).status,'clarification_required');
+});
+test('exact inventory count includes failed accepted uploads but distinguishes searchable documents',()=>{
+    const result=metadataAnswer('count',docs);
+    assert.match(result.claims[0]!.text,/3 uploaded documents.*2 searchable/);
+    assert.equal(result.metadataSources?.length,3);
+    assert.match(metadataAnswer('count',[]).claims[0]!.text,/0 uploaded documents/);
+});
+const evidence: Evidence[]=[{id:'E1',chunkId:'c1',documentId:'roof',versionId:'v-roof',documentName:roof.name,pageNumber:9,kind:'text',content:'Total roof area is 4,479 square feet.'},{id:'E2',chunkId:'c2',documentId:'roof',versionId:'v-roof',documentName:roof.name,pageNumber:10,kind:'text',content:'The predominant roof pitch is 10/12.'},{id:'E3',chunkId:'c3',documentId:'other',versionId:'v-other',documentName:other.name,pageNumber:1,kind:'text',content:'API architecture handbook.'}];
+test('discovery counts distinct verified documents, not chunks or model totals',async()=>{
+    const result=await discover('roof measurement',evidence,5,{propose:async()=>[{evidenceId:'E1',quote:evidence[0]!.content},{evidenceId:'E2',quote:evidence[1]!.content}],verify:async()=>true});
+    assert.equal(result.status,'answered');assert.equal(result.citations.length,1);assert.match(result.explanation,/Found 1 verified matching document/);assert.match(result.explanation,/2 of 5 searchable documents/);assert.match(result.explanation,/not an exhaustive/);
+});
+test('discovery refuses fabricated evidence, failed semantic verification and exact zero claims',async()=>{
+    const bad=await discover('roof measurement',evidence,5,{propose:async()=>[{evidenceId:'E9',quote:'made up evidence'},{evidenceId:'E1',quote:'fabricated text'}],verify:async()=>{throw Error('must not verify invalid quotes')}});
+    assert.equal(bad.status,'insufficient_evidence');assert.equal(bad.claims.length,0);
+    const wrong=await discover('roof measurement',evidence,5,{propose:async()=>[{evidenceId:'E3',quote:'API architecture handbook.'}],verify:async()=>false});assert.equal(wrong.status,'insufficient_evidence');assert.equal(wrong.citations.length,0);
+});
+
+test('failed topic discovery never falls back to inventory or an unrelated older report',()=>{
+    const inventory: HistoryTurn={question:'List my uploaded documents.',answer:'3 documents',sources:docs.map(d=>({documentId:d.id,versionId:d.versionId!,documentName:d.name}))};
+    const failedDiscovery: HistoryTurn={question:'How many documents are related to property measurement?',answer:'',sources:[]};
+    assert.equal(contentScope('What is the roof area in that report?',docs,[...history,inventory,failedDiscovery],null).clarify,true);
+    assert.equal(resolveDocument('When did I upload that?',docs,[...history,inventory,failedDiscovery],null),undefined);
+    assert.deepEqual(contentScope('What is the roof area in 73948146.pdf?',docs,[inventory,failedDiscovery],null),{scope:[roof.id],clarify:false});
+    assert.deepEqual(contentScope('What is the roof area in that report?',docs,history,null),{scope:[roof.id],clarify:false});
+    assert.equal(contentScope('What is the roof area in unknown.pdf?',docs,history,null).clarify,true);
+    assert.equal(contentScope('Compare that property with other documents',docs,history,null).clarify,false);
+    assert.deepEqual(contentScope('What other measurements are in that report?',docs,history,null),{scope:[roof.id],clarify:false});
+    assert.deepEqual(contentScope('Compare hips and ridges in that report',docs,history,null),{scope:[roof.id],clarify:false});
+});
+test('inventory does not overwrite the last verified single report reference',()=>{
+    const inventory: HistoryTurn={question:'How many documents do I have?',answer:'3 documents',sources:docs.map(d=>({documentId:d.id,versionId:d.versionId!,documentName:d.name}))};
+    assert.deepEqual(contentScope('What is the roof area in that report?',docs,[...history,inventory],null),{scope:[roof.id],clarify:false});
+});
+test('discovery samples each document before extra excerpts and retains contiguous real source text',()=>{
+    const e=selectDiscoveryEvidence([{...evidence[0]!,content:'A'.repeat(1300)},{...evidence[1]!,content:'B'.repeat(1300)},{...evidence[2]!,content:'C'.repeat(1300)}],2600);
+    assert.deepEqual(e.map(x=>x.documentId),['roof','other']);
+    assert.equal(e[0]!.content,'A'.repeat(1000));
+});
+test('server quotes selected original excerpts and retains independently verified document matches',async()=>{
+    const r=await discover('property measurement',evidence,3,{propose:async()=>[{evidenceId:'E1'},{evidenceId:'E3'}],verify:async()=>false,review:async()=>[true,false]});
+    assert.equal(r.status,'answered');assert.equal(r.citations.length,1);assert.equal(r.citations[0]!.documentId,roof.id);assert.equal(r.citations[0]!.quote,evidence[0]!.content);
+    const invalid=await discover('property measurement',evidence,3,{propose:async()=>[{evidenceId:'E1'},{evidenceId:'E3'}],verify:async()=>true,review:async()=>[true]});
+    assert.equal(invalid.status,'insufficient_evidence');
+});

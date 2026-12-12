@@ -94,3 +94,37 @@ test('image inspection uses placed physical dimensions, not pixel count alone', 
     assert.ok(Math.abs((areas.get(2) ?? 0) - 612 * 792) < 4000);
     assert.equal(areas.size, 1);
 });
+
+// These are the exact handbooks used during the user's acceptance testing.
+test('RidgeLine v1 preserves complete pricing, architecture, and permissions rows', async () => {
+    const doc = await parse('ridgeline-v1');
+    const chunks = buildChunks(doc);
+    const tables = chunks.filter(c => c.kind === 'table');
+    assert.equal(doc.pageCount, 5);
+    assert.deepEqual(doc.warnings, []);
+    assert.equal(tables.length, 16);
+    assert.equal(tables.filter(c => c.pageNumber === 1).length, 5);
+    const price = tables.find(c => c.source?.cells?.[0] === 'RF-240');
+    assert.deepEqual(price?.source?.cells, ['RF-240', 'Roofing sheet B', 'sheet', '1,250']);
+    assert.equal(price?.pageNumber, 3);
+    assert.match(price?.text ?? '', /Unit price \(INR\): 1,250/);
+    const api = tables.find(c => c.source?.cells?.[0] === 'API service');
+    assert.deepEqual(api?.source?.cells, ['API service', 'Express / TypeScript', 'Authentication, tenant-scoped requests, estimate lifecycle']);
+    assert.ok(tables.some(c => c.text.includes('PostgreSQL 16')));
+    assert.ok(tables.some(c => c.text.includes('Project manager') && c.text.includes('approve or reject')));
+    assert.ok(chunks.some(c => c.pageNumber === 2 && /Only a project manager can approve/i.test(c.text)));
+});
+test('RidgeLine replacement preserves the new price without leaking old row values', async () => {
+    const doc = await parse('ridgeline-v2');
+    const row = buildChunks(doc).find(c => c.kind === 'table' && c.source?.cells?.[0] === 'RF-240');
+    assert.deepEqual(doc.warnings, []);
+    assert.deepEqual(row?.source?.cells, ['RF-240', 'Roofing sheet B', 'sheet', '1,450']);
+    assert.ok(!row?.text.includes('1,250'));
+});
+test('RidgeLine image-only inspection retains OCR provenance and numeric facts', async () => {
+    const doc = await parse('ridgeline-ocr');
+    assert.ok(doc.blocks.some(b => b.source?.method === 'ocr' && b.text.includes('INS-4821')));
+    assert.ok(doc.blocks.some(b => b.text.includes('1,840 square feet')));
+    assert.ok(doc.blocks.some(b => b.text.includes('6:12')));
+    assert.ok(doc.blocks.some(b => b.text.includes('Two damaged flashing strips')));
+});

@@ -16,12 +16,15 @@ export type Citation = {
     claimIndex: number;
     extractionMethod?: 'pdf_text' | 'ocr';
 };
+export type MetadataSource = { documentId: string; versionId: string; documentName: string; field: string; value: string };
 export type Answer = {
-    status: AnswerDraft['status'];
+    status: AnswerDraft['status'] | 'guidance' | 'metadata' | 'invalidated';
+    invalidationReason?: 'replaced' | 'deleted';
     claims: {
         text: string;
         citationIds: string[];
     }[];
     explanation: string;
     citations: Citation[];
+    metadataSources?: MetadataSource[];
 };

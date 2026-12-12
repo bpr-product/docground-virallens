@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { queueTransaction, forJob, lockWorkspace, bumpRevision } from '../database/db.ts';
 import type { Tx } from '../database/db.ts';
 import { policy } from '../core/policy.ts';
+import { trace, traced, traceContent } from '../core/trace.ts';
 import { AppError } from '../core/errors.ts';
 import { readFile, removeFile } from '../providers/storage.ts';
-import { parsePdf } from '../providers/parser.ts';
+import { parsePdf, activeParserVersion } from '../providers/parser.ts';
 import { buildChunks } from './content.ts';
-import { embedTexts } from '../providers/ai.ts';
+import { activeModels, embedTexts } from '../providers/ai.ts';
 export interface Job {
     id: string;
     workspace_id: string;
@@ -29,26 +30,33 @@ async function scoped<T>(job: Job, fn: (tx: Tx) => Promise<T>) { return forJob(j
 async function ensurePending(tx: Tx, job: Job) { const { rows: [v] } = await tx.query<{
     storage_key: string;
     page_count: number | null;
+    parser: string | null;
     embedding_model: string | null;
     status: string;
     warnings: string[];
     active_version_id: string | null;
-}>(`SELECT v.storage_key,v.page_count,v.embedding_model,v.status,v.warnings,d.active_version_id FROM docground.versions v JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id WHERE v.id=$1 AND d.id=$2 AND d.pending_version_id=v.id AND d.status IN ('processing','updating') AND v.status IN ('queued','extracting','embedding','indexing')`, [job.version_id, job.document_id]); if (!v)
+}>(`SELECT v.storage_key,v.page_count,v.parser,v.embedding_model,v.status,v.warnings,d.active_version_id FROM docground.versions v JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id WHERE v.id=$1 AND d.id=$2 AND d.pending_version_id=v.id AND d.status IN ('processing','updating') AND v.status IN ('queued','extracting','embedding','indexing')`, [job.version_id, job.document_id]); if (!v)
     throw new LeaseLost(); return v; }
 async function complete(tx: Tx, job: Job) { await tx.query(`UPDATE docground.jobs SET status='completed',lease_token=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND lease_token=$2`, [job.id, job.lease_token]); }
 async function ingest(job: Job, signal: AbortSignal) {
     const initial = await scoped(job, async (tx) => { const v = await ensurePending(tx, job); const { rows: [r] } = await tx.query<{
         count: string;
-    }>(`SELECT count(*)::text AS count FROM docground.chunks WHERE version_id=$1`, [job.version_id]); if (Number(r?.count ?? 0) > 0 && v.page_count && v.embedding_model === policy.embeddingModel) {
-        await tx.query(`UPDATE docground.versions SET status='embedding' WHERE id=$1`, [job.version_id]);
+    }>(`SELECT count(*)::text AS count FROM docground.chunks WHERE version_id=$1`, [job.version_id]); if (Number(r?.count ?? 0) > 0 && v.page_count && v.parser === activeParserVersion) {
+        // The extraction is independent of embedding identity. Never reuse vectors from another model.
+        if (v.embedding_model !== activeModels.embedding)
+            await tx.query('UPDATE docground.chunks SET embedding=NULL WHERE version_id=$1', [job.version_id]);
+        await tx.query(`UPDATE docground.versions SET status='embedding',embedding_model=$2 WHERE id=$1`, [job.version_id, activeModels.embedding]);
         return { ...v, resume: true };
     } await tx.query(`UPDATE docground.versions SET status='extracting' WHERE id=$1`, [job.version_id]); return { ...v, resume: false }; });
+    trace('ingest.started', { resumed: initial.resume, previousParser: initial.parser, parser: activeParserVersion, model: activeModels.embedding, dimensions: activeModels.dimensions });
     if (!initial.resume) {
-        const bytes = await readFile(initial.storage_key);
+        const bytes = await traced('ingest.storage_read', {}, () => readFile(initial.storage_key));
         signal.throwIfAborted();
-        const parsed = await parsePdf(bytes, AbortSignal.any([signal, AbortSignal.timeout(policy.parserTimeoutMs)]));
+        const parsed = await traced('ingest.extract', { bytes: bytes.length }, () => parsePdf(bytes, AbortSignal.any([signal, AbortSignal.timeout(policy.parserTimeoutMs)])));
         signal.throwIfAborted();
         const chunks = buildChunks(parsed);
+        trace('ingest.chunked', { parser: parsed.parser, pageCount: parsed.pageCount, warnings: parsed.warnings, chunks: chunks.length, tableRows: chunks.filter(c => c.kind === 'table').length });
+        for (const chunk of chunks) trace('ingest.chunk', { ordinal: chunk.ordinal, page: chunk.pageNumber, kind: chunk.kind, characters: chunk.text.length, preview: traceContent(chunk.text) });
         await scoped(job, async (tx) => {
             await ensurePending(tx, job);
             await tx.query('DELETE FROM docground.chunks WHERE version_id=$1', [job.version_id]);
@@ -56,27 +64,32 @@ async function ingest(job: Job, signal: AbortSignal) {
                 const batch = chunks.slice(start, start + 100).map(c => ({ ordinal: c.ordinal, page_number: c.pageNumber, kind: c.kind, content: c.text, source: c.source ?? {} }));
                 await tx.query(`INSERT INTO docground.chunks(workspace_id,version_id,ordinal,page_number,kind,content,source) SELECT $1,$2,x.ordinal,x.page_number,x.kind,x.content,x.source FROM jsonb_to_recordset($3::jsonb) AS x(ordinal int,page_number int,kind text,content text,source jsonb)`, [job.workspace_id, job.version_id, JSON.stringify(batch)]);
             }
-            await tx.query(`UPDATE docground.versions SET status='embedding',page_count=$2,parser=$3,embedding_model=$4,warnings=$5 WHERE id=$1`, [job.version_id, parsed.pageCount, parsed.parser, policy.embeddingModel, JSON.stringify(parsed.warnings)]);
+            await tx.query(`UPDATE docground.versions SET status='embedding',page_count=$2,parser=$3,embedding_model=$4,warnings=$5 WHERE id=$1`, [job.version_id, parsed.pageCount, parsed.parser, activeModels.embedding, JSON.stringify(parsed.warnings)]);
         });
+        trace('ingest.chunks_persisted', { count: chunks.length });
     }
+    let batchNumber = 0;
     while (true) {
         signal.throwIfAborted();
         const rows = await scoped(job, async (tx) => { await ensurePending(tx, job); return (await tx.query<{
             id: string;
             content: string;
-        }>(`SELECT id,content FROM docground.chunks WHERE version_id=$1 AND embedding IS NULL ORDER BY ordinal LIMIT 48`, [job.version_id])).rows; });
+        }>(`SELECT id,content FROM docground.chunks WHERE version_id=$1 AND embedding IS NULL ORDER BY ordinal LIMIT 16`, [job.version_id])).rows; });
         if (!rows.length)
             break;
-        const vectors = await embedTexts(rows.map(r => r.content), signal);
+        batchNumber++;
+        const vectors = await traced('ingest.embedding_batch', { batch: batchNumber, count: rows.length, model: activeModels.embedding, inputCharacters: rows.reduce((n,r) => n + r.content.length, 0) }, () => embedTexts(rows.map(r => r.content), signal));
         signal.throwIfAborted();
         await scoped(job, async (tx) => { await ensurePending(tx, job); const data = rows.map((row, i) => ({ id: row.id, embedding: `[${vectors[i]!.join(',')}]` })); await tx.query(`UPDATE docground.chunks c SET embedding=x.embedding::vector FROM jsonb_to_recordset($1::jsonb) AS x(id uuid,embedding text) WHERE c.id=x.id AND c.version_id=$2 AND c.embedding IS NULL`, [JSON.stringify(data), job.version_id]); });
+        trace('ingest.embeddings_persisted', { batch: batchNumber, count: vectors.length, dimensions: vectors[0]?.length });
     }
-    await scoped(job, async (tx) => { const v = await ensurePending(tx, job); const { rows: [check] } = await tx.query<{
+    const final = await scoped(job, async (tx) => { const v = await ensurePending(tx, job); const { rows: [check] } = await tx.query<{
         total: string;
         missing: string;
     }>(`SELECT count(*)::text AS total,count(*) FILTER (WHERE embedding IS NULL)::text AS missing FROM docground.chunks WHERE version_id=$1`, [job.version_id]); if (!check || Number(check.total) === 0 || Number(check.missing) !== 0)
         throw new Error('Incomplete index'); const status = v.warnings.length ? 'partial' : 'ready'; if (v.active_version_id)
-        await tx.query(`UPDATE docground.versions SET status='superseded' WHERE id=$1`, [v.active_version_id]); await tx.query(`UPDATE docground.versions SET status=$2,error_code=NULL WHERE id=$1`, [job.version_id, status]); await tx.query(`UPDATE docground.documents SET active_version_id=$2,pending_version_id=NULL,status=$3,updated_at=now() WHERE id=$1`, [job.document_id, job.version_id, status]); await bumpRevision(tx, job.workspace_id); await complete(tx, job); });
+        await tx.query(`UPDATE docground.versions SET status='superseded' WHERE id=$1`, [v.active_version_id]); await tx.query(`UPDATE docground.versions SET status=$2,error_code=NULL WHERE id=$1`, [job.version_id, status]); await tx.query(`UPDATE docground.documents SET active_version_id=$2,pending_version_id=NULL,status=$3,updated_at=now() WHERE id=$1`, [job.document_id, job.version_id, status]); await bumpRevision(tx, job.workspace_id); await complete(tx, job); return { status, total: Number(check.total), missing: Number(check.missing), warnings: v.warnings }; });
+    trace('ingest.completed', final);
 }
 async function expireUpload(job: Job) {
     // Fence the reservation before touching external storage. A delayed upload must not
@@ -145,6 +158,7 @@ export async function runJob(job: Job, signal: AbortSignal) {
         const deferred = e instanceof Deferred;
         const retry = deferred || ((!(e instanceof AppError) || e.retryable) && job.attempts < policy.maxAttempts);
         const code = deferred ? 'DEFERRED' : e instanceof AppError ? e.code : 'PROCESSING_FAILED';
+        trace('job_failure', { jobId: job.id, kind: job.kind, attempt: job.attempts, code, retry });
         try {
             await scoped(job, async (tx) => {
                 if (retry) {

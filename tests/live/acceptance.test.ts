@@ -26,7 +26,7 @@ async function upload(a: ReturnType<typeof agent>, name: string, path = '/api/v1
     documentId: string;
     versionId: string;
 }; }
-async function newChat(a: ReturnType<typeof agent>) { const r = await a('/api/v1/conversations', { method: 'POST', body: JSON.stringify({ documentIds: null }) }); assert.equal(r.status, 201); return (await r.json() as {
+async function newChat(a: ReturnType<typeof agent>, documentIds: string[] | null = null) { const r = await a('/api/v1/conversations', { method: 'POST', body: JSON.stringify({ documentIds }) }); assert.equal(r.status, 201); return (await r.json() as {
     id: string;
 }).id; }
 async function ask(a: ReturnType<typeof agent>, id: string, question: string) { const r = await a(`/api/v1/conversations/${id}/messages`, { method: 'POST', body: JSON.stringify({ question, requestId: randomUUID() }) }); assert.equal(r.status, 200, await r.clone().text()); return await r.json() as {
@@ -58,7 +58,16 @@ test('real signup, document retrieval, isolation, replacement, deletion', { skip
         assert.equal((await b(`/api/v1/documents/${first.documentId}`)).status, 404);
         assert.equal((await b(`/api/v1/documents/${first.documentId}/file`)).status, 404);
         assert.equal((await b(`/api/v1/documents/${first.documentId}`, { method: 'DELETE' })).status, 404);
-        const chat = await newChat(a);
+        const unaffectedChat = await newChat(a);
+        await ask(a, unaffectedChat, 'Hi');
+        const chat = await newChat(a, [first.documentId]);
+        const count = await ask(a, chat, 'How many documents do I have?');
+        assert.equal(count.answer.status, 'metadata');
+        assert.match(count.answer.claims[0]!.text, /1 uploaded document/);
+        const bChat = await newChat(b);
+        const emptyCount = await ask(b, bChat, 'How many documents do I have?');
+        assert.equal(emptyCount.answer.status, 'metadata');
+        assert.match(emptyCount.answer.claims[0]!.text, /0 uploaded documents/);
         const answer = await ask(a, chat, 'How many days of paid annual leave do full-time employees receive?');
         assert.equal(answer.answer.status, 'answered');
         assert.match(answer.answer.claims.map(c => c.text).join(' '), /20/);
@@ -67,20 +76,41 @@ test('real signup, document retrieval, isolation, replacement, deletion', { skip
         assert.equal((await b(`/api/v1/conversations/${chat}/messages`)).status, 404);
         const cite = answer.answer.citations[0]!;
         assert.equal((await b(`/api/v1/messages/${answer.id}/citations/${cite.id}`)).status, 404);
+        const uploaded = await ask(a, chat, 'When did I upload that?');
+        assert.equal(uploaded.answer.status, 'metadata');
+        assert.match(uploaded.answer.claims[0]!.text, /policy-v1\.pdf/);
+        assert.equal(uploaded.answer.citations.length, 0);
         const missing = await ask(a, chat, 'What is the monthly salary of the CEO?');
         assert.equal(missing.answer.status, 'insufficient_evidence');
         const updated = await upload(a, 'policy-v2.pdf', `/api/v1/documents/${first.documentId}/versions`);
         await ready(a, first.documentId);
-        assert.equal((await a(`/api/v1/conversations/${chat}/messages`)).status, 404);
+        const preserved = await a(`/api/v1/conversations/${chat}/messages`);
+        assert.equal(preserved.status, 200);
+        const historical = await preserved.json() as { id: string; messages: { question: string; answer: { status: string; invalidationReason?: string; claims: unknown[]; citations: unknown[]; metadataSources?: unknown[] } }[] };
+        assert.equal(historical.id, chat);
+        assert.ok(historical.messages.length >= 4);
+        assert.ok(historical.messages.every(m => m.answer.status === 'invalidated' && m.answer.invalidationReason === 'replaced' && !m.answer.claims.length && !m.answer.citations.length && !m.answer.metadataSources));
+        assert.ok(historical.messages.some(m => m.question.includes('paid annual leave')));
+        assert.equal((await a(`/api/v1/messages/${answer.id}/citations/${cite.id}`)).status, 404);
+        const safeHistory = await a(`/api/v1/conversations/${unaffectedChat}/messages`);
+        assert.equal(safeHistory.status, 200);
+        assert.equal((await safeHistory.json() as {messages: {answer: {status: string}}[]}).messages[0]?.answer.status, 'guidance');
         assert.equal((await a(`/api/v1/documents/${first.documentId}/file?versionId=${first.versionId}`)).status, 404);
-        const nextChat = await newChat(a);
+        const nextChat = chat;
         const fresh = await ask(a, nextChat, 'How many days of paid annual leave do full-time employees receive?');
         assert.equal(fresh.answer.status, 'answered');
         assert.match(fresh.answer.claims.map(c => c.text).join(' '), /24/);
         assert.ok(fresh.answer.citations.every(c => c.versionId === updated.versionId));
         assert.equal((await a(`/api/v1/documents/${first.documentId}`, { method: 'DELETE' })).status, 202);
         assert.equal((await a(`/api/v1/documents/${first.documentId}/file`)).status, 404);
-        assert.equal((await a(`/api/v1/conversations/${nextChat}/messages`)).status, 404);
+        const scrubbed = await a(`/api/v1/conversations/${nextChat}/messages`);
+        assert.equal(scrubbed.status, 200);
+        const redacted = await scrubbed.json() as {title: string; documentIds: string[]; messages: { question: string; answer: { status: string; invalidationReason?: string; claims: unknown[]; citations: unknown[]; metadataSources?: unknown[] } }[]};
+        assert.deepEqual(redacted.documentIds, []);
+        assert.equal(redacted.title, 'Conversation (source removed)');
+        assert.ok(redacted.messages.every(m => m.question === '[Question removed]' && m.answer.status === 'invalidated' && m.answer.invalidationReason === 'deleted' && !m.answer.claims.length && !m.answer.citations.length && !m.answer.metadataSources));
+        assert.equal((await a(`/api/v1/messages/${fresh.id}/citations/${fresh.answer.citations[0]!.id}`)).status, 404);
+        assert.equal((await a(`/api/v1/conversations/${unaffectedChat}/messages`)).status, 200);
         for (let i = 0; i < 120; i++) {
             const r = await a(`/api/v1/documents/${first.documentId}`);
             if (r.status === 404)

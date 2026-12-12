@@ -1,0 +1,10 @@
+# Use with compose.yaml for native Next.js and Express development on Windows.
+# Only the local storage emulator is published; the worker retains its internal URL.
+services:
+  storage:
+    ports:
+      - '127.0.0.1:10000:10000'
+  worker:
+    environment:
+      NODE_ENV: development
+      DOCGROUND_TRACE_CONTENT: ${DOCGROUND_TRACE_CONTENT:-0}

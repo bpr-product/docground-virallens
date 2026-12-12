@@ -1,9 +1,10 @@
-import { withPdf, parseLocalFile } from './local-parser.ts';
+import { withPdf, parseLocalFile, LOCAL_PARSER_VERSION } from './local-parser.ts';
 import { config } from '../core/config.ts';
 import { AppError, invalid } from '../core/errors.ts';
 import { normalizeText } from '../documents/content.ts';
 import type { Block, ParsedDocument } from '../documents/content.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
+export const activeParserVersion = config.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT ? 'azure-layout-2024-11-30' : LOCAL_PARSER_VERSION;
 interface Region {
     pageNumber: number;
     polygon?: number[];
@@ -85,7 +86,7 @@ function normalizeLayout(result: LayoutResult, pageCount: number): ParsedDocumen
         throw invalid('The layout provider did not return every PDF page. Verify its page limits and tier.', 'INCOMPLETE_LAYOUT');
     if (seen.size < pageCount)
         warnings.push(`${pageCount - seen.size} page(s) contained no readable blocks.`);
-    return { pageCount, parser: 'azure-layout-2024-11-30', blocks, warnings };
+    return { pageCount, parser: activeParserVersion, blocks, warnings };
 }
 async function azureParse(bytes: Buffer, pageCount: number, signal: AbortSignal): Promise<ParsedDocument> {
     const endpoint = new URL(config.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT!);

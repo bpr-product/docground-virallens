@@ -1,5 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import pino from 'pino';
+import { withTrace, traceError } from '../../../packages/core/trace.ts';
+import { freeHosting } from '../../../packages/core/policy.ts';
 import { config, requireServices } from '../../../packages/core/config.ts';
 import { pool } from '../../../packages/database/db.ts';
 import { initStorage } from '../../../packages/providers/storage.ts';
@@ -15,7 +17,7 @@ while (!shutdown.signal.aborted) {
     try {
         const job = await claimJob();
         if (!job) {
-            await sleep(1000, undefined, { signal: shutdown.signal }).catch(() => { });
+            await sleep(freeHosting ? 5000 : 1000, undefined, { signal: shutdown.signal }).catch(() => { });
             continue;
         }
         const control = new AbortController();
@@ -27,14 +29,14 @@ while (!shutdown.signal.aborted) {
         timer.unref();
         log.info({ jobId: job.id, kind: job.kind, attempt: job.attempts }, 'Job claimed');
         try {
-            await runJob(job, signal);
+            await withTrace({ jobId: job.id, documentId: job.document_id, versionId: job.version_id, attempt: job.attempts }, () => runJob(job, signal));
         }
         finally {
             clearInterval(timer);
         }
     }
-    catch {
-        log.error('Worker iteration failed');
+    catch (error) {
+        log.error(traceError(error), 'Worker iteration failed');
         await sleep(3000, undefined, { signal: shutdown.signal }).catch(() => { });
     }
 }
