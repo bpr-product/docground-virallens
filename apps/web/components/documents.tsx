@@ -83,7 +83,7 @@ export function Documents({ loading, docs, session, refresh, onChat, onPreview, 
         <div className={`dropzone ${drag ? 'dragging' : ''}`} onDragOver={e => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={e => { e.preventDefault(); setDrag(false); void upload(Array.from(e.dataTransfer.files)); }}>
             <CloudUpload size={18}/>
             <p><strong>{batch ? `Uploading ${batch.current} of ${batch.total}` : busy ? 'Working on your documents…' : drag ? 'Release to upload' : 'Drop PDFs here'}</strong> {batch ? batch.name : <>or <button type="button" className="text-link" disabled={busy} onClick={() => input.current?.click()}>browse files</button></>}</p>
-            <span className="dropzone-limits">Up to {megabytes} MB and {session.limits.maxPages} pages · {session.layoutEnabled ? 'Cloud layout extraction' : 'Local extraction with English OCR'}</span>
+            <span className="dropzone-limits">Up to {megabytes} MB and {session.limits.maxPages} pages per file · Supports text-based PDFs and English scans</span>
         </div>
         {batch && <div className="notice" role="status" aria-live="polite"><LoaderCircle size={15} className="spin"/> Sending {batch.name}. Extraction and indexing continue after upload.</div>}
         {error && <div role="alert" className="notice error">{error}</div>}
