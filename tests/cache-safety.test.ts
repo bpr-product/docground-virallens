@@ -79,3 +79,14 @@ test('duplicate verified claims are removed without losing distinct source links
     const combined:Answer={...answer,claims:[...answer.claims,{text:answer.claims[0]!.text,citationIds:['second']}],citations:[c,{...c,id:'second',claimIndex:1,chunkId:'second-chunk'}]};
     const merged=deduplicateClaims(combined);assert.equal(merged.claims.length,1);assert.equal(merged.citations.length,2);assert.ok(reusableAnswer(merged,['v3']));
 });
+
+test('unit rate headers support exact grounded price and quantity without guessing currencies or dates',()=>{
+    const e:Evidence={...row,content:'Item code: NB-R240\nMaterial description: Roofing Sheet\nUnit: Sheet\nUnit rate (INR): 1,480'};
+    const question='What is the unit rate of NB-R240?';
+    const answer=groundedDirectPrice(question,[e]);
+    assert.equal(answer?.claims[0]?.text,'NB-R240 costs 1,480 INR per sheet.');
+    assert.equal(answer?.claims[0]?.supports[0]?.quote,e.content);
+    assert.equal(unitPriceIntent('What is the current unit price of NB-R240?'),null);
+    assert.equal(groundedDirectPrice(question,[{...e,content:e.content.replace('(INR)','')}]),null);
+    assert.equal(groundedDirectPrice(question,[e,{...e,id:'E2',content:e.content.replace('1,480','1,580')}]),null);
+});

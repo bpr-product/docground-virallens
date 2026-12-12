@@ -5,7 +5,7 @@ import { aiPolicy, estimateTokens } from '../core/ai-budget.ts';
 import { isFollowup } from './routing.ts';
 
 // Bump whenever prompt, retrieval, verification or interpretation changes.
-export const answerCacheVersion = 'grounded-v9-evidence-first-planning-2026-12-12';
+export const answerCacheVersion = 'grounded-v10-layout-coverage-2026-12-12';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type CacheDocument = {id:string; status:string; active_version_id:string|null; name:string; embedding_model:string|null};
 export type CacheKeys = { exact:string; semantic:string|null };
@@ -14,7 +14,7 @@ export function unitPriceIntent(question:string):string|null {
     // unit-price questions. Numbers, qualifiers, negation, currencies, dates,
     // scope, multiple items, taxes and quantities cannot disappear from a key.
     const q=question.trim();
-    const patterns=[/^(?:what is|what['’]s) (?:the )?(?:unit )?(?:price|cost) (?:of|for) (?:product |item )?([A-Za-z0-9][A-Za-z0-9_-]{1,39})\??$/i,/^how much does (?:product |item )?([A-Za-z0-9][A-Za-z0-9_-]{1,39}) cost\??$/i];
+    const patterns=[/^(?:what is|what['’]s) (?:the )?(?:unit (?:price|cost|rate)|price|cost) (?:of|for) (?:product |item )?([A-Za-z0-9][A-Za-z0-9_-]{1,39})\??$/i,/^how much does (?:product |item )?([A-Za-z0-9][A-Za-z0-9_-]{1,39}) cost\??$/i];
     const item=patterns.map(p=>p.exec(q)?.[1]).find(Boolean);
     return item&&/[a-z]/i.test(item)&&/\d/.test(item)?item:null;
 }

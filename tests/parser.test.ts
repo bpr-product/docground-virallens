@@ -128,3 +128,42 @@ test('RidgeLine image-only inspection retains OCR provenance and numeric facts',
     assert.ok(doc.blocks.some(b => b.text.includes('6:12')));
     assert.ok(doc.blocks.some(b => b.text.includes('Two damaged flashing strips')));
 });
+
+// Generate a small selectable-text regression document using the same geometry
+// patterns as the Northbridge manual, without embedding a user's uploaded file.
+function bandedFixture():Buffer {
+    const text=(x:number,y:number,s:string)=>'BT /F1 10 Tf 1 0 0 1 '+x+' '+y+' Tm ('+s.replace(/([\\()])/g,'\\$1')+') Tj ET\n';
+    const page1=[
+        text(65,700,'Order subtotal (before tax)'),text(279,700,'Required approval'),
+        text(65,669,'Up to INR 15,000'),text(279,669,'Site supervisor'),
+        text(65,638,'Above INR 15,000 and up to INR 75,000'),text(279,638,'Procurement manager'),
+        text(65,607,'Above INR 75,000'),text(279,607,'Procurement manager and finance controller'),
+        text(65,550,'The requester must record the project code on the purchase order.')
+    ].join('');
+    const priceRows=[['NB-R220','Corrugated roofing sheet, 2.2 m','Sheet','1,260'],['NB-R240','Galvanized roofing sheet, 2.4 m','Sheet','1,480'],['NB-R300','Galvanized roofing sheet, 3.0 m','Sheet','1,850'],['NB-F120','Roof flashing, 1.2 m','Piece','320'],['NB-S050','Self-drilling screws, pack of 50','Pack','275'],['NB-M025','Waterproof membrane, 25 m','Roll','2,950'],['NB-G010','Gutter bracket, standard','Piece','165']];
+    const page2=[text(65,700,'Item code'),text(151,700,'Material description'),text(382,700,'Unit'),text(443,700,'Unit rate (INR)'),...priceRows.flatMap((r,i)=>{const y=669-i*31;return [text(65,y,r[0]!),text(151,y,r[1]!),text(382,y,r[2]!),text(r[3]!.length===5?518:526,y,r[3]!)];}),text(65,400,'The table is the current standard price list.')].join('');
+    const page3=[text(65,700,'Event'),text(201,700,'Inventory action'),text(65,669,'Order approved'),text(201,669,'No inventory quantity changes until stock is reserved.'),text(65,638,'Stock reserved'),text(201,638,'Available stock decreases; reserved stock increases.'),text(201,607,'On-hand stock and reserved stock decrease by the dispatched quantity.'),text(65,600,'Shipment dispatched'),text(201,594,'Available stock does not decrease again.'),text(65,563,'Reservation cancelled'),text(201,556,'Reserved stock decreases; available stock increases.'),text(65,550,'before dispatch'),text(65,480,'A damage claim must include the purchase order number.')].join('');
+    const pages=[page1,page2,page3];
+    const objs=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+    for(const [i,stream] of pages.entries()){
+        objs.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents '+(5+i*2)+' 0 R >>');
+        objs.push('<< /Length '+Buffer.byteLength(stream)+' >>\nstream\n'+stream+'endstream');
+    }
+    let pdf='%PDF-1.4\n',offsets=[0];
+    for(const [i,obj] of objs.entries()){offsets.push(Buffer.byteLength(pdf));pdf+=(i+1)+' 0 obj\n'+obj+'\nendobj\n';}
+    const xref=Buffer.byteLength(pdf);
+    pdf+='xref\n0 '+offsets.length+'\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+offsets.length+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+    return Buffer.from(pdf);
+}
+test('native column bands preserve all right-aligned rates, long labels and staggered wrapped rows',async()=>{
+    const doc=await parseLocalPdf(bandedFixture());
+    assert.equal(doc.pageCount,3);
+    assert.deepEqual(doc.warnings,[]);
+    const rows=doc.blocks.filter(b=>b.kind==='table');
+    assert.deepEqual([1,2,3].map(p=>rows.filter(b=>b.pageNumber===p).length),[3,7,4]);
+    assert.deepEqual(rows.find(b=>b.source?.cells?.[0]==='NB-R240')?.source?.cells,['NB-R240','Galvanized roofing sheet, 2.4 m','Sheet','1,480']);
+    assert.deepEqual(rows.find(b=>b.source?.cells?.[0]==='Above INR 15,000 and up to INR 75,000')?.source?.cells,['Above INR 15,000 and up to INR 75,000','Procurement manager']);
+    assert.deepEqual(rows.find(b=>b.source?.cells?.[0]==='Shipment dispatched')?.source?.cells,['Shipment dispatched','On-hand stock and reserved stock decrease by the dispatched quantity. Available stock does not decrease again.']);
+    assert.deepEqual(rows.find(b=>b.source?.cells?.[0]==='Reservation cancelled before dispatch')?.source?.cells,['Reservation cancelled before dispatch','Reserved stock decreases; available stock increases.']);
+    assert.ok(doc.blocks.some(b=>b.kind==='text'&&b.text.includes('A damage claim must include the purchase order number.')));
+});

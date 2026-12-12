@@ -412,3 +412,11 @@ test('valid active topical predicates are not silently normalized into catalog o
     await assert.rejects(resolveIntentPlan(input,{plan:async()=>{throw new AppError(503,'AI_PROVIDER_LIMIT','limited',true);},review:async()=>{throw Error('unexpected');}}),{code:'AI_PROVIDER_LIMIT'});
     await assert.rejects(resolveIntentPlan(input,{plan:async()=>{throw new AppError(503,'AI_INVALID_RESPONSE','invalid transport schema',true);},review:async()=>{throw Error('unexpected');}}),{code:'AI_INVALID_RESPONSE'});
 });
+
+test('singular upload dates route directly to scoped metadata; compound content stays planned',()=>{
+    for(const q of ['When did I upload Northbridge_Materials_Procurement_Handbook.pdf?','When did I upload "employee policy.pdf"?','When was Roof.pdf uploaded?','When did I upload that?'])assert.deepEqual(initialRoute(q),{kind:'metadata',field:'uploaded'},q);
+    assert.deepEqual(initialRoute('When did I upload the latest version of Roof.pdf?'),{kind:'metadata',field:'version_uploaded'});
+    for(const q of ['When did I upload this and what does the report contain?','When did I upload Roof.pdf and summarize employee policy.pdf?','When was the policy issued according to Roof.pdf?','What are the dates stated in Roof.pdf?'])assert.equal(initialRoute(q).kind,'content',q);
+    assert.equal(resolveDocument('When did I upload "employee policy.pdf"?',docs,[],null)?.id,'policy');
+    assert.equal(resolveDocument('When did I upload unknown.pdf?',docs,[],null),undefined);
+});

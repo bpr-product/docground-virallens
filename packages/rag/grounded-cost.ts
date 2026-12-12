@@ -24,7 +24,7 @@ function rates(source:Evidence):Rate[] {
         const field=(labels:string)=>content.match(new RegExp(`^(?:${labels}):\\s*([^\\r\\n]+)$`,'im'))?.[1]?.trim();
         const item=field('SKU|Item code|Product code|Item ID|Product ID|Product|Material|Item');
         const unit=field('Unit|UOM|Unit of measure');
-        const rate=content.match(new RegExp(`^(?:Unit price|Unit cost|Price per unit)\\s*\\((${currency})\\):\\s*(${number})\\s*$`,'im'));
+        const rate=content.match(new RegExp(`^(?:Unit price|Unit cost|Unit rate|Price per unit)\\s*\\((${currency})\\):\\s*(${number})\\s*$`,'im'));
         if(!item||!unit||!rate||content.length>1200||!/^[-\p{L}\p{N} _/]{1,80}$/u.test(item)||!/^[-\p{L}\p{N} /]{1,35}$/u.test(unit))return [];
         return [{item,amount:rate[2]!,currency:currencyName(rate[1]!),unit:unitName(unit),quote:content}];
     }

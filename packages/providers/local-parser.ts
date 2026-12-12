@@ -11,7 +11,7 @@ import { blocksFromPage, ocrQuality, readPositionedPages } from '../documents/la
 import type { PositionedPage } from '../documents/layout.ts';
 import type { ParsedDocument } from '../documents/content.ts';
 
-export const LOCAL_PARSER_VERSION = 'poppler-tesseract-v2';
+export const LOCAL_PARSER_VERSION = 'poppler-tesseract-v3';
 const exec = promisify(execFile);
 const linuxLimits = process.platform === 'linux' && existsSync('/usr/bin/prlimit');
 const native = ['pdfinfo', 'pdftotext', 'pdftoppm', 'pdfimages', 'tesseract'] as const;

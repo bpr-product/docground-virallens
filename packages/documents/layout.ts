@@ -1,5 +1,6 @@
 import { normalizeText, tableBlocks } from './content.ts';
 import type { Block } from './content.ts';
+import { columnBands } from './table-bands.ts';
 
 /** Common coordinate representation for Poppler and Tesseract word boxes. */
 export type Word = { text: string; x: number; y: number; w: number; h: number; flow: string; line: string; confidence: number };
@@ -86,6 +87,26 @@ export function blocksFromPage(page: PositionedPage, pageNumber: number, method:
     for (let i = 0; i < rows.length; i++) {
         const header = rows[i]!;
         if (header.cells.length < 2 || header.cells.length > 12 || header.cells.some(c => !/\p{L}/u.test(c.text) || numeric(c.text) || c.text.length > 64 || c.text.split(/\s+/).length > 8)) continue;
+        // Native PDFs can right-align a numeric value far from its heading,
+        // or vertically center one cell against a multi-line neighbouring cell.
+        // Require stable column intervals and complete row bands before consuming
+        // words. Keep the older conservative edge matcher as a fallback, and
+        // do not loosen the OCR acceptance rules.
+        const banded = method === 'pdf_text' ? columnBands<Cell,Row>(rows,i,height,page.width) : undefined;
+        if (banded) {
+            const previous = rows[i-1];
+            const section = previous?.cells.length === 1 && header.y - previous.y <= height * 5 && previous.cells[0]!.text.length <= 100 ? previous.cells[0]!.text : undefined;
+            const extracted = tableBlocks(banded.matrix,pageNumber,table++,section);
+            for (const [k,block] of extracted.entries()) {
+                const group=banded.groups[k];
+                if(!group)continue;
+                const words=group.flatMap(r=>r.row.words);
+                blocks.push({...block,source:{...block.source,...source(words),spans:[...source(header.words).spans,...source(words).spans]}});
+            }
+            for(const word of [...header.words,...banded.groups.flatMap(g=>g.flatMap(r=>r.row.words))])consumed.add(word);
+            i=banded.end;
+            continue;
+        }
         const aligned: { row: Row; cells: (Cell | undefined)[]; index: number }[] = [];
         for (let j = i + 1; j < rows.length; j++) {
             const row = rows[j]!;

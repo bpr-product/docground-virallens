@@ -280,7 +280,28 @@ export function plannedCoverage(plan:IntentPlan|undefined,ready:number):'page'|'
  * natural-language question. The legacy parser remains for cheap exact
  * inventory/help operations and historical compatibility. Discovery must
  * pass the same semantic content-predicate contract as other set queries. */
+/** A complete, singular upload-history request is application metadata, even
+ * for an unindexed PDF. Do not let a model turn it into PDF-content retrieval.
+ * Compound requests and embedded-document dates still use semantic planning. */
+function explicitUploadDate(question:string):Route|undefined {
+    const q=question.trim().replace(/[?!]+$/,'').trim();
+    const target=/^when (?:did (?:i|we) upload|have (?:i|we) uploaded)\s+(.+)$/i.exec(q)?.[1]
+        ?? /^when (?:was|were)\s+(.+?)\s+uploaded$/i.exec(q)?.[1];
+    if(!target)return;
+    const version=/^(?:the )?(?:current|latest|new|replacement) version of\s+/i;
+    const name=target.replace(version,'').trim();
+    const reference=/^(?:it|this|that|(?:this|that|the|my) (?:document|pdf|file|report))$/i.test(name);
+    const filename=name.replace(/^(["'])(.*)\1$/,'$2');
+    const singleFile=/^[^?!;\r\n]+\.pdf$/i.test(filename)&&
+        (filename.match(/\.pdf\b/gi)?.length??0)===1&&
+        !/\b(?:and|or)\s+(?:when|what|how|which|why|who|show|list|summari[sz]e|explain|compare|give|tell|did|does|is|are|was|were)\b/i.test(filename)&&
+        !/\b(?:according to|in the report|in the document)\b/i.test(filename);
+    if(!reference&&!singleFile)return;
+    return {kind:'metadata',field:version.test(target)?'version_uploaded':'uploaded'};
+}
 export function initialRoute(question:string):Route{
+    const upload=explicitUploadDate(question);
+    if(upload)return upload;
     const route=routeQuestion(question);
     if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))return route;
     if(route.kind==='guidance'&&isCapabilityQuestion(question))return route;
