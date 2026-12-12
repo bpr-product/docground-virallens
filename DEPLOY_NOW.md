@@ -1,3 +1,9 @@
+# Existing reviewer deployment — current release
+
+The free reviewer service already exists at https://docground-review.onrender.com/ and uses `bpr-product/docground-virallens`, main. Do not create a new database, bucket, repository or service, rotate credentials, or rerun the cutover for this code-only release. After the consolidated installer passes its full typecheck, tests, static build and credential scan and pushes the commit, deploy that commit using the existing Render dashboard. Run `node scripts/verify-quality.mjs https://docground-review.onrender.com --run` once the intended commit is live. The instructions below are the original provisioning procedure, retained for historical/recovery reference only.
+
+---
+
 # DocGround: one-pass, zero-payment reviewer release
 
 ## Already complete
@@ -9,7 +15,7 @@
 ## Only remaining operator actions
 
 1. Extract this archive **over** `D:\leap\docground` (not a fresh nested folder). Preserve `.env`, `.env.render.local`, `.git`, `package-lock.json`, and the Azurite volume. Stop the two development terminals (Ctrl+C). Start Docker Desktop. Confirm you want existing PDF originals copied from Azurite into your private Supabase bucket; originals are not deleted. Keep the local worker/API stopped after the cutover, since the shared database cannot safely use two storage backends at once. Do not run `down -v`. If the Supabase secret previously pasted in chat was real rather than a sample, rotate it in Supabase and update `.env.render.local` before continuing.
-2. At https://github.com/new create an **empty private** repository `bpr-product/docground` (no README, license or gitignore). Then run this one command from the project root:
+2. At https://github.com/new create an **empty private** repository `bpr-product/docground-virallens` (no README, license or gitignore). Then run this one command from the project root:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\prepare-release.ps1 -CopyExistingPdfs

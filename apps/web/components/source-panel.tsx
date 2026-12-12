@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { BookOpen, ExternalLink, FileText, X, LoaderCircle, AlertTriangle, ChevronRight, ListChecks } from 'lucide-react';
 import type { Citation, Source, DocumentItem, Message } from '../lib/api';
 import { api, ApiError, fileUrl, messageOf } from '../lib/api';
-import { evidenceSummary, highlightedExcerpt } from '../lib/answer-details';
+import { evidenceSummary, highlightedExcerpt, formatLibraryDate, formatLibraryText } from '../lib/answer-details';
 
 export type Selection = { type: 'answer'; messageId: string; citationId?: string } | { type: 'document'; document: DocumentItem };
 
@@ -42,15 +42,15 @@ export function SourcePanel({ selection, message, onClose, workspaceId }: {
     const records=new Map<string,NonNullable<NonNullable<typeof answer>['metadataSources']>>();
     for(const record of answer?.metadataSources??[]) { const rows=records.get(record.documentId)??[];rows.push(record);records.set(record.documentId,rows); }
     return <aside className="source-panel evidence-panel" aria-label={doc?'Document preview':'Answer details'}>
-        <header><div><span className="eyebrow">{doc?'ORIGINAL DOCUMENT':'ANSWER DETAILS'}</span><h2>{doc?'Document preview':'Supporting evidence'}</h2></div><button ref={close} className="icon-btn" aria-label="Close evidence panel" onClick={onClose}><X size={21}/></button></header>
+        <header><div><span className="eyebrow">{doc?'ORIGINAL DOCUMENT':'ANSWER DETAILS'}</span><h2>{doc?'Document preview':answer?.status==='metadata'?'Library details':'Supporting evidence'}</h2></div><button ref={close} className="icon-btn" aria-label="Close evidence panel" onClick={onClose}><X size={21}/></button></header>
         <div className="source-panel-body">
         {!available?<div className="notice warn">This answer is no longer available. Ask again using your current documents.</div>:doc?<>
             <div className="source-file"><span className="file-icon"><FileText size={22}/></span><div><h3>{doc.name}</h3><p>{doc.pageCount===null?'Page count unavailable':`${doc.pageCount} pages`}</p></div></div>
             {url&&<><a href={url} target="_blank" rel="noopener noreferrer" className="secondary full"><ExternalLink size={16}/> Open original PDF</a><div className="pdf-preview"><iframe title="Original PDF preview" src={url} sandbox="allow-same-origin" referrerPolicy="no-referrer"/></div></>}
         </>:<>
             <div className="evidence-overview"><span className="eyebrow">YOUR QUESTION</span><p>{message?.question}</p><div className="evidence-counts"><span><FilesIcon/> {summary?.documents??0} {(summary?.documents??0)===1?'document':'documents'}</span>{groups.length>0&&<span><BookOpen size={14}/> {groups.length} {groups.length===1?'passage':'passages'}</span>}{records.size>0&&<span><ListChecks size={14}/> Library records</span>}</div></div>
-            {answer?.explanation&&<p className="evidence-note">{answer.explanation}</p>}
-            {records.size>0&&<section className="evidence-records" aria-label="Document library records"><h3>Document library records</h3>{[...records.entries()].map(([id,items])=><div className="record-card" key={id}><strong><FileText size={15}/> {items[0]?.documentName}</strong><dl>{items.map((item,i)=><div key={`${item.field}-${i}`}><dt>{item.field}</dt><dd>{item.value.endsWith('Z')&&/\(UTC\)$/.test(item.field)?new Date(item.value).toLocaleString():item.value}</dd></div>)}</dl></div>)}</section>}
+            {answer?.explanation&&<p className="evidence-note">{answer.status==='metadata'?formatLibraryText(answer.explanation):answer.explanation}</p>}
+            {records.size>0&&<section className="evidence-records" aria-label="Document library records"><h3>Document library records</h3>{[...records.entries()].map(([id,items])=><div className="record-card" key={id}><strong><FileText size={15}/> {items[0]?.documentName}</strong><dl>{items.map((item,i)=><div key={`${item.field}-${i}`}><dt>{item.field}</dt><dd>{item.value.endsWith('Z')&&/\(UTC\)$/.test(item.field)?formatLibraryDate(item.value):item.value}</dd></div>)}</dl></div>)}</section>}
             {groups.length>0&&<>
                 <section className="evidence-list" aria-label="Cited passages"><h3>Source passages <small>{groups.length}</small></h3>{groups.map((group,index)=><button type="button" key={group.citation.id} aria-pressed={citation?.id===group.citation.id} className={`evidence-item ${citation?.id===group.citation.id?'active':''}`} onClick={()=>choose(group.citation)}><span className="source-index">{index+1}</span><span className="evidence-item-copy"><strong>{group.citation.documentName}</strong><small>Page {group.citation.pageNumber}{group.citation.extractionMethod==='ocr'?' · OCR':''}</small><span className="evidence-clip">“{group.citation.quote}”</span></span><ChevronRight size={16}/></button>)}</section>
                 <section className="evidence-detail" ref={details} aria-label="Selected passage"><div className="evidence-detail-heading"><h3>Selected passage</h3><span>Page {citation?.pageNumber}</span></div>

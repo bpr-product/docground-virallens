@@ -2,7 +2,9 @@
  * No eval, no arbitrary code, no inference about units or missing operands. The
  * evidence reviewer remains responsible for provenance and contextual correctness. */
 const numberPattern='[+-]?(?:\\d{1,3}(?:,\\d{3})+|\\d{1,15})(?:\\.\\d{1,6})?';
-const equation=new RegExp(`(${numberPattern})\\s*([+−\\-×*÷/])\\s*(${numberPattern})\\s*=\\s*(${numberPattern})`,'g');
+const currencyPattern='(?:INR|USD|EUR|GBP|CAD|AUD|JPY|SGD|AED|Rs\\.?|₹|\\$|€|£)';
+const operand=`(?:${currencyPattern}\\s*)?(${numberPattern})(?:\\s*${currencyPattern})?`;
+const equation=new RegExp(`${operand}\\s*([+−\\-×*÷/])\\s*${operand}\\s*=\\s*${operand}`,'gi');
 type Decimal={n:bigint; scale:bigint};
 function decimal(input:string):Decimal {
     const value=input.replaceAll(',','');const negative=value.startsWith('-');
@@ -11,7 +13,7 @@ function decimal(input:string):Decimal {
 }
 const absolute=(n:bigint)=>n<0n?-n:n;
 export function calculationRequested(question:string):boolean {
-    return /\b(?:calculate|calculation|compute|multiply|divide|difference|total (?:cost|price)|combined cost|sum of|percentage|percent|how much|cost for|cost of)\b/i.test(question);
+    return /\b(?:calculate|calculation|compute|multiply|divide|difference|total (?:cost|price)|combined cost|sum of|percentage|percent|how much|cost for|cost of)\b/i.test(question)||(/\b(?:cost|price|pay)\b/i.test(question)&&/\d/.test(question));
 }
 export function checkExplicitCalculations(question:string,claims:string[]):boolean {
     if(!calculationRequested(question))return true;
@@ -41,4 +43,26 @@ export function checkExplicitCalculations(question:string,claims:string[]):boole
         }
     }
     return true;
+}
+
+/** Exact base-10 multiplication. Never use floating point for quoted money. */
+export function multiplyDecimal(a:string,b:string):string|null {
+    const valid=new RegExp(`^${numberPattern}$`);
+    if(!valid.test(a)||!valid.test(b))return null;
+    const x=decimal(a),y=decimal(b),n=x.n*y.n,d=x.scale*y.scale;
+    return formatDecimal(n,d);
+}
+function formatDecimal(n:bigint,d:bigint):string {
+    const precision=d.toString().length-1;
+    const digits=absolute(n).toString().padStart(precision+1,'0');
+    const whole=digits.slice(0,digits.length-precision).replace(/\B(?=(\d{3})+(?!\d))/g,',');
+    const fraction=precision?digits.slice(-precision).replace(/0+$/,''):'';
+    return `${n<0n?'-':''}${whole}${fraction?'.'+fraction:''}`;
+}
+
+export function subtractDecimal(a:string,b:string):string|null {
+    const valid=new RegExp(`^${numberPattern}$`);
+    if(!valid.test(a)||!valid.test(b))return null;
+    const x=decimal(a),y=decimal(b);
+    return formatDecimal(x.n*y.scale-y.n*x.scale,x.scale*y.scale);
 }

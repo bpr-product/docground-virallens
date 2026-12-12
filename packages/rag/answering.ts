@@ -2,6 +2,9 @@ import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { trace, traceContent, traced } from '../core/trace.ts';
 import { abstain, validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { checkExplicitCalculations } from './calculations.ts';
+import { groundedUnitCost, groundedPriceComparison } from './grounded-cost.ts';
+import type { HistoryTurn } from './routing.ts';
+import { AppError } from '../core/errors.ts';
 
 /** Only fixed, non-factual greetings bypass document retrieval. */
 export function isGreeting(question: string): boolean {
@@ -26,19 +29,41 @@ type AnsweringProvider = {
     draft: (question: string, evidence: Evidence[], reason?: DraftReason) => Promise<AnswerDraft>;
     verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>;
 };
+type AnswerContext = {originalQuestion?:string;previous?:HistoryTurn;resolved?:boolean;requiredDocumentIds?:string[]};
 type Outcome = { answer: Answer; stage: string; attempts: number; draftClaims: number };
 
-/** At most one repair. Every published factual claim must pass both checks. */
-export async function answerFromEvidence(question: string, retrieved: Evidence[], provider: AnsweringProvider): Promise<Outcome> {
+/** A narrowly proven structured operation can be evaluated by code. All other
+ * factual answers require exact source validation and independent model review.
+ * At most one new draft after a malformed or unsupported response. */
+export async function answerFromEvidence(question: string, retrieved: Evidence[], provider: AnsweringProvider, context:AnswerContext={}): Promise<Outcome> {
     const screened = screenEvidence(retrieved);
     const evidence = screened.evidence;
     if (screened.flagged && !evidence.length) return { answer: abstain('The retrieved excerpts contained potential model-directed instructions but no remaining usable factual evidence. Check the original document.'), stage: 'instruction_screen_no_evidence', attempts: 0, draftClaims: 0 };
     if (!evidence.length) return { answer: abstain(), stage: 'no_retrieved_chunks', attempts: 0, draftClaims: 0 };
+    const original=context.originalQuestion??question;
+    const calculated=groundedUnitCost(original,context.previous,evidence);
+    const compared=calculated?null:groundedPriceComparison(original,evidence,context.requiredDocumentIds);
+    const deterministic=calculated??compared;
+    if(deterministic){
+        const answer=validateDraft(deterministic,evidence);
+        if(answer.status==='answered'&&answer.claims.length&&checkExplicitCalculations(original,answer.claims.map(c=>c.text))){
+            trace(calculated?'answer.grounded_calculation':'answer.grounded_comparison',{claims:answer.claims.length,citations:answer.citations.length});
+            return {answer:{...answer,explanation:[calculated?'Calculated from the cited unit price and your requested quantity.':'Compared equivalent unit prices in the requested documents.',screened.flagged?screenedEvidenceNotice:''].filter(Boolean).join(' ')},stage:calculated?'deterministic_calculation':'deterministic_comparison',attempts:0,draftClaims:answer.claims.length};
+        }
+    }
     let reason: DraftReason | undefined;
     let conflictSeen = false;
     let draftClaims = 0;
     for (let attempt = 1; attempt <= 2; attempt++) {
-        const draft = await provider.draft(question, evidence, reason);
+        let draft:AnswerDraft;
+        try { draft=await provider.draft(question,evidence,reason); }
+        catch(error) {
+            if(!(error instanceof AppError)||error.code!=='AI_INVALID_RESPONSE')throw error;
+            trace('answer.draft_protocol_invalid',{attempt});
+            reason='invalid_citations';
+            if(attempt===1)continue;
+            break;
+        }
         draftClaims = draft.claims.length;
         trace('answer.draft', { attempt, status: draft.status, claims: draft.claims.map((c,i) => ({ index: i, text: traceContent(c.text), supports: c.supports.map(s => ({ evidenceId: /^E\d{1,5}$/.test(s.evidenceId) ? s.evidenceId : 'invalid', quote: traceContent(s.quote) })) })) });
         conflictSeen ||= draft.status === 'conflicting_evidence';
@@ -46,24 +71,28 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
         trace('answer.citation_validation', { attempt, draftClaims, validClaims: answer.claims.length, status: answer.status });
         if (answer.claims.length) {
             // Repair must not silently resolve a previously reported conflict.
-            if (!checkExplicitCalculations(question,answer.claims.map(c=>c.text))) {
+            if (!checkExplicitCalculations(original,answer.claims.map(c=>c.text))) {
                 trace('answer.calculation_rejected',{attempt});
                 reason='unsupported_claims';
+            } else if(context.requiredDocumentIds?.some(id=>!answer.citations.some(c=>c.documentId===id))){
+                trace('answer.incomplete_comparison',{attempt,required:context.requiredDocumentIds.length,cited:new Set(answer.citations.map(c=>c.documentId)).size});
+                reason='missing_evidence';
             } else if (conflictSeen && answer.status !== 'conflicting_evidence') {
                 reason = 'unsupported_claims';
             } else if (await traced('answer.verify', { attempt, claims: draftClaims }, () => provider.verify(draft, evidence, question))) {
-                const explanation = [answer.explanation, screened.flagged ? screenedEvidenceNotice : '', isOverviewQuestion(question) ? 'This overview is limited to the information supported by the retrieved excerpts.' : ''].filter(Boolean).join(' ');
+                const explanation = [answer.explanation, screened.flagged ? screenedEvidenceNotice : '', isOverviewQuestion(original) ? 'This overview is limited to the information supported by the retrieved excerpts.' : ''].filter(Boolean).join(' ');
                 return { answer: { ...answer, explanation }, stage: attempt === 1 ? 'verified' : 'verified_after_repair', attempts: attempt, draftClaims };
             } else {
                 reason = 'unsupported_claims';
             }
         } else if (draft.status === 'clarification_required') {
-            return { answer, stage: 'clarification_required', attempts: attempt, draftClaims };
+            if(!context.resolved&&!context.requiredDocumentIds?.length)return { answer, stage: 'clarification_required', attempts: attempt, draftClaims };
+            reason='missing_evidence';
         } else if (draft.status === 'answered' || draft.status === 'conflicting_evidence') {
             reason = 'invalid_citations';
         } else {
             reason = 'missing_evidence';
-            if ((!isOverviewQuestion(question) && !screened.flagged) || attempt === 2) return { answer, stage: 'model_abstained', attempts: attempt, draftClaims };
+            if ((!isOverviewQuestion(original) && !screened.flagged && !context.resolved && !context.requiredDocumentIds?.length) || attempt === 2) return { answer, stage: 'model_abstained', attempts: attempt, draftClaims };
         }
         trace('answer.repair_decision', { attempt, reason });
     }

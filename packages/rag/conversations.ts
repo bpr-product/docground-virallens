@@ -4,12 +4,12 @@ import { consume } from '../database/usage.ts';
 import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
-import { activeModels, embedTexts, draftAnswer, rewriteQuestion, verifyClaims, reviewClaims, proposeDocumentMatches } from '../providers/ai.ts';
+import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches } from '../providers/ai.ts';
 import { abstain, coverageMode } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
-import { routeQuestion, guidanceFor, metadataAnswer, resolveDocument, contentScope, clarifyDocument } from './routing.ts';
+import { routeQuestion, guidanceFor, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn } from './routing.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
@@ -69,21 +69,22 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const revision = await lockWorkspace(tx, ws);
         const c = await conversation(tx, id);
         const existing = await prior(tx, id, requestId, question);
-        if (existing) return { existing, revision, scope: c.documentIds, effectiveScope: c.documentIds, clarify: false, history: [] as HistoryTurn[], ready: 0, partialCount: 0, unavailableCount: 0 };
+        if (existing) return { existing, revision, scope: c.documentIds, effectiveScope: c.documentIds, clarify: false, history: [] as HistoryTurn[], turn:undefined as HistoryTurn|undefined, ready: 0, partialCount: 0, partialIds:[] as string[], unavailableCount: 0 };
         await consume(tx, ws, 'answer', policy.answerRequestsPerHour);
         const docs = await scopeState(tx, c.documentIds);
         // Prior source IDs are stored by the server, not supplied by the browser or model.
-        const recent = (await tx.query<{question: string; answer: Answer}>(`SELECT question,answer FROM docground.messages WHERE conversation_id=$1 ORDER BY created_at DESC,id DESC LIMIT 5`, [id])).rows.reverse();
-        const history: HistoryTurn[] = currentHistory(recent).filter(r => !isGreeting(r.question)).map(r => ({ question: r.question.slice(0, 1000), answer: r.answer.claims.map(claim => claim.text).join(' ').slice(0, 1200), sources: [...r.answer.citations, ...(r.answer.metadataSources ?? [])].filter(source => docs.some(d => d.id === source.documentId)).map(({ documentId, versionId, documentName }) => ({ documentId, versionId, documentName })).filter((source,i,all) => all.findIndex(x => x.documentId === source.documentId && x.versionId === source.versionId) === i).slice(0, 20) }));
+        const recent = (await tx.query<{question: string; answer: Answer}>(`SELECT question,answer FROM docground.messages WHERE conversation_id=$1 ORDER BY created_at DESC,id DESC LIMIT 8`, [id])).rows.reverse();
+        const history: HistoryTurn[] = currentHistory(recent).filter(r => !isGreeting(r.question)).map(r => ({ question: r.question.slice(0, 1000), status:r.answer.status, citations:r.answer.citations.slice(0,12), answer: r.answer.claims.map(claim => claim.text).join(' ').slice(0, 1200), sources: [...r.answer.citations, ...(r.answer.metadataSources ?? [])].filter(source => docs.some(d => d.id === source.documentId)).map(({ documentId, versionId, documentName }) => ({ documentId, versionId, documentName })).filter((source,i,all) => all.findIndex(x => x.documentId === source.documentId && x.versionId === source.versionId) === i).slice(0, 20) }));
         const documentContext = docs.map(d => ({ id: d.id, name: d.name, status: d.status, versionId: d.active_version_id }));
         const resolution = route.kind === 'content' ? contentScope(question, documentContext, history, c.documentIds) : {scope: c.documentIds, clarify: false};
         const effectiveScope = resolution.scope;
+        const turn = route.kind==='content'&&!resolution.clarify ? contextualTurn(question,documentContext,history,effectiveScope) : undefined;
         const selected = docs.filter(d => effectiveScope === null || effectiveScope.includes(d.id));
         if (!resolution.clarify && (route.kind === 'content' || route.kind === 'discovery') && selected.some(d => ['ready', 'partial'].includes(d.status) && d.embedding_model !== activeModels.embedding))
             throw new AppError(409, 'REINDEX_REQUIRED', 'A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
         if (!resolution.clarify && (route.kind === 'content' || route.kind === 'discovery') && selected.some(d => d.active_version_id && !['ready', 'partial'].includes(d.status)))
             throw conflict('A document in this conversation is being updated or needs attention. Wait for it to finish, or start a chat with other documents.');
-        return { existing: null, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
+        return { existing: null, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, turn, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id), unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
     });
     trace('ask.scope', { conversationId: id, revision: start.revision, selectedDocumentIds: start.scope, effectiveDocumentIds: start.effectiveScope, clarificationRequired: start.clarify, ready: start.ready, partialCount: start.partialCount, unavailableCount: start.unavailableCount, historyCount: start.history.length });
     if (start.existing) return start.existing;
@@ -96,23 +97,22 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     else if (start.clarify) answer = clarifyDocument();
     else if (!start.ready) answer = abstain('There are no searchable documents in this conversation yet. Upload a PDF and wait until processing completes.');
     else {
-        // Once a specific document is resolved, do not feed other documents' previous
-        // answers to the query rewriter. The SQL scope is enforced separately.
-        const scopedHistory = start.effectiveScope?.length === 1 ? start.history.filter(turn=>turn.sources.length>0 && turn.sources.every(source=>source.documentId===start.effectiveScope?.[0])) : start.history;
-        const query = route.kind === 'discovery' ? route.topic : await traced('search.rewrite', { historyCount: scopedHistory.length }, () => rewriteQuestion(question, scopedHistory));
+        // Conversation context is deterministic and version-scoped; the question
+        // cannot be silently replaced by a failed LLM rewrite.
+        const context = contextualQuestion(question,start.turn);
+        const query = route.kind === 'discovery' ? route.topic : context.query;
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
         const [embedding] = await traced('search.embedding', { model: activeModels.embedding, dimensions: activeModels.dimensions }, () => embedTexts([query]));
         if (!embedding) throw new AppError(503, 'EMBEDDING_UNAVAILABLE', 'Search is temporarily unavailable.', true);
         const evidence = await forUser(userId, async (tx, ws) => {
             if (await lockWorkspace(tx, ws) !== start.revision) throw conflict('Your documents changed. Please ask again.');
             await conversation(tx, id);
-            return route.kind === 'discovery' ? retrieveDiscovery(tx, ws, start.effectiveScope, query, embedding) : retrieve(tx, ws, start.effectiveScope, query, embedding, question, start.ready);
+            return route.kind === 'discovery' ? retrieveDiscovery(tx, ws, start.effectiveScope, query, embedding) : retrieve(tx, ws, start.effectiveScope, query, embedding, question, start.ready, context.pinnedChunkIds);
         });
         dependencies = [...new Set(evidence.map(e => e.versionId))];
         if (route.kind === 'discovery') answer = await discover(route.topic, evidence, start.ready, { propose: proposeDocumentMatches, verify: verifyClaims, review: reviewClaims });
         else {
-            const resolvedQuestion = query === question ? question : `${question}\nResolved retrieval context: ${query}`;
-            const result = await answerFromEvidence(resolvedQuestion, evidence, { draft: draftAnswer, verify: verifyClaims });
+            const result = await answerFromEvidence(context.prompt, evidence, { draft: draftAnswer, verify: verifyClaims }, { originalQuestion:question, previous:start.turn, resolved:!!start.turn || start.effectiveScope?.length===1, requiredDocumentIds:/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question)&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined });
             answer = result.answer;
             if (coverageMode(question,start.ready) && answer.claims.length) {
                 const covered=new Set(evidence.map(e=>e.documentId)).size;
@@ -120,9 +120,15 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             }
             trace('rag_answer', { retrievedChunks: evidence.length, retrievedVersions: dependencies.length, partialCoverage: start.partialCount + start.unavailableCount > 0, stage: result.stage, attempts: result.attempts, draftClaims: result.draftClaims, verifiedClaims: answer.claims.length });
         }
-        if ((start.partialCount || start.unavailableCount) && answer.claims.length) {
-            const coverage = [start.partialCount ? `${start.partialCount} ${start.partialCount === 1 ? 'document has' : 'documents have'} incomplete extraction` : '', start.unavailableCount ? `${start.unavailableCount} ${start.unavailableCount === 1 ? 'document is' : 'documents are'} not searchable` : ''].filter(Boolean).join('; ');
-            answer = { ...answer, explanation: [answer.explanation, `In the search scope, ${coverage}. This answer uses the available evidence.`].filter(Boolean).join(' ') };
+        if (answer.claims.length) {
+            const broad=route.kind==='discovery'||!!coverageMode(question,start.ready)||/\b(?:all|every|any|complete|across)\b/i.test(question);
+            const citedPartial=new Set(answer.citations.filter(c=>start.partialIds.includes(c.documentId)).map(c=>c.documentId)).size;
+            const partial=broad?start.partialCount:citedPartial;
+            const unavailable=broad?start.unavailableCount:0;
+            if(partial||unavailable){
+                const coverage=[partial?`${partial} ${partial===1?'source has':'sources have'} incomplete extraction`:'',unavailable?`${unavailable} ${unavailable===1?'document is':'documents are'} not searchable`:''].filter(Boolean).join('; ');
+                answer={...answer,explanation:[answer.explanation,`Coverage: ${coverage}. Check the original sources.`].filter(Boolean).join(' ')};
+            }
         }
     }
     const committed = await forUser(userId, async (tx, ws) => {

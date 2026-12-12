@@ -11,7 +11,7 @@ type Hit = Omit<Evidence, 'id'> & {
     lexicalRank?: number;
 };
 const source = `SELECT c.id,c.id AS "chunkId",d.id AS "documentId",v.id AS "versionId",d.name AS "documentName",c.page_number AS "pageNumber",c.content,c.kind,c.ordinal,c.source->>'method' AS "extractionMethod" FROM docground.chunks c JOIN docground.versions v ON v.workspace_id=c.workspace_id AND v.id=c.version_id JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id AND d.active_version_id=v.id WHERE c.workspace_id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND v.embedding_model=$3 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$4 AND ($2::uuid[] IS NULL OR d.id=ANY($2))`;
-export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query, searchableCount: number | null = scope?.length ?? null): Promise<Evidence[]> {
+export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = []): Promise<Evidence[]> {
     const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions];
     const mode=coverageMode(originalQuery,searchableCount);
     const semanticSource=source.replace(' FROM docground.chunks', ',CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance FROM docground.chunks');
@@ -23,10 +23,14 @@ export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | nu
     const lexical = lexicalQuery(originalQuery === query ? query : `${originalQuery} ${query}`);
     const nameVector = `to_tsvector('simple',regexp_replace(d.name,'[^[:alnum:]]+',' ','g'))`;
     const keywords = lexical ? await traced('search.keyword', { query: traceContent(lexical) }, () => tx.query<Hit>(`${source} AND (c.search_vector @@ websearch_to_tsquery('simple',$5) OR ${nameVector} @@ websearch_to_tsquery('simple',$5)) ORDER BY (c.search_vector @@ websearch_to_tsquery('simple',$5)) DESC,ts_rank_cd(c.search_vector,websearch_to_tsquery('simple',$5)) DESC,ts_rank_cd(${nameVector},websearch_to_tsquery('simple',$5)) DESC,c.ordinal,c.id LIMIT $6`, [...args, lexical, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
-    const patterns = identifierPatterns(originalQuery);
+    const patterns = identifierPatterns(`${originalQuery} ${query}`);
     const exact = patterns.length ? await traced('search.exact_identifier', { identifiers: patterns.length }, () => tx.query<Hit>(`${source} AND c.content ~* ANY($5::text[]) ORDER BY (c.kind='table') DESC,c.ordinal,c.id LIMIT $6`, [...args, patterns, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
+    // Re-read prior cited chunks through the SAME workspace/current-version
+    // predicate. Browser IDs and prior answer text are never source evidence.
+    const pinned = pinnedChunkIds.length ? await tx.query<Hit>(`${source} AND c.id=ANY($5::uuid[]) ORDER BY array_position($5::uuid[],c.id) LIMIT 8`, [...args,pinnedChunkIds.slice(0,8)]) : {rows:[] as Hit[]};
     const fused=reciprocalRank<Hit>([semantic.rows,keywords.rows]);
-    const ranked = mode?prioritizeCoverage(prioritizeExact<Hit>(exact.rows,fused),mode):prioritizeExact<Hit>(exact.rows,fused);
+    const direct=prioritizeExact<Hit>([...pinned.rows,...exact.rows],fused);
+    const ranked = mode?prioritizeCoverage(direct,mode):direct;
     const summarize = (rows: Hit[]) => rows.map((r, index) => ({ rank: index + 1, distance: r.distance, chunkId: r.chunkId, page: r.pageNumber, ordinal: r.ordinal, kind: r.kind, documentId: r.documentId, chars: r.content.length, preview: traceContent(r.content) }));
     trace('search.candidates', { semantic: semantic.rows.length, keyword: keywords.rows.length, exact: exact.rows.length, merged: ranked.length, semanticHits: summarize(semantic.rows.slice(0, 10)), keywordHits: summarize(keywords.rows.slice(0, 10)), exactHits: summarize(exact.rows) });
     // Expand nearby text only after ranking. All expansion uses the identical eligibility predicate.

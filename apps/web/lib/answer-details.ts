@@ -28,3 +28,22 @@ export function highlightedExcerpt(content: string, quote: string): {before:stri
     const offset=normalized.indexOf(target);
     return offset<0 ? null : {before:normalized.slice(0,offset),match:normalized.slice(offset,offset+target.length),after:normalized.slice(offset+target.length)};
 }
+
+/** Presentation only: raw UTC values remain in persisted library records. PDF
+ * quotations and document answers never pass through this formatter. */
+export function formatLibraryDate(value:string,timeZone?:string):string {
+    const date=new Date(value);
+    if(!Number.isFinite(date.getTime()))return value;
+    return new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short',...(timeZone?{timeZone}:{})}).format(date);
+}
+export function formatLibraryText(value:string,timeZone?:string):string {
+    return value.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z(?:\s*\(UTC\))?/g,date=>formatLibraryDate(date.replace(/\s*\(UTC\)$/,''),timeZone))
+        .replace(/ · ready\.?$/i,' · Searchable')
+        .replace(/ · partially searchable\.?$/i,' · Partially searchable')
+        .replace(/ · not searchable\.?$/i,' · Not searchable');
+}
+/** A repeated quote can support several claims; markers refer to the same
+ * deduplicated inspector group while preserving server-issued citation IDs. */
+export function claimMarkers(answer:Answer,claimIndex:number):{index:number;citationId:string}[] {
+    return evidenceGroups(answer.citations).flatMap((group,index)=>group.claimIndexes.includes(claimIndex)?[{index:index+1,citationId:group.citation.id}]:[]);
+}

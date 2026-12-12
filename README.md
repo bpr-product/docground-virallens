@@ -2,7 +2,7 @@
 
 A private, evidence-first document workspace. Upload a PDF, ask questions, verify the source, replace outdated knowledge, or delete it. Built from scratch for the ViralLens Full Stack Engineer take-home assignment.
 
-**Verification status:** 90 deterministic unit/transport tests and 16 native PDF/OCR tests passed; regressions are documented in [verification](docs/verification.md). The operator confirmed local AI and Supabase connectivity; the three migration checksums and restricted role permissions were verified on the existing Neon database. The operator confirmed restricted runtime login, all three migration checksums, six checksum-verified PDF copies into private Supabase storage, dependency-aware typechecking, static frontend build and 90/90 deterministic tests before the final Git cleanup. Docker deployment, hosted smoke and remaining lifecycle/security acceptance are still release gates.
+**Current release:** consolidated conversational grounding, current-version reference resolution, deterministic supported arithmetic, named-document comparisons and evidence navigation. The previous deployed commit `1f2ab42` is live at [DocGround](https://docground-review.onrender.com/). This candidate has passed 130 deterministic tests and 16 native PDF/OCR tests; full dependency-aware typechecking, production build and the expanded hosted acceptance suite are mandatory release gates. See [complete-release validation](docs/release-validation.md).
 
 **Deploy the zero-payment reviewer version:** [one-pass release guide](DEPLOY_NOW.md).
 
@@ -12,7 +12,7 @@ Requirements: Docker Engine/Compose, a dedicated Neon PostgreSQL database with p
 
 1. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell).
 2. Set `DATABASE_URL` to the Neon connection URI (use `sslmode=require` and a direct endpoint for this initial implementation), `BETTER_AUTH_SECRET` to a cryptographically random value, and `AI_PROVIDER=cloudflare`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to your Workers AI credentials. Use `AI_PROVIDER=openai` and `OPENAI_API_KEY` only if you explicitly prefer the paid alternative. Generate the auth secret with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` or another secure random generator. Do not share or commit `.env`.
-3. Leave Azure Document Intelligence variables unset. Optional paid Azure Layout remains available as an explicit paired configuration, not an automatic fallback. The local Compose emulator needs no cloud account. Generate a local key with `node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"` and set `DOCGROUND_LOCAL_STORAGE_KEY` in your ignored `.env`. Set `BLOB_CONNECTION_STRING` only for a real private Blob account.
+3. Leave Azure Document Intelligence variables unset. Optional paid Azure Layout remains available as an explicit paired configuration, not an automatic fallback. The local Compose emulator needs no cloud storage account. Generate a local key with `node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"` and set `DOCGROUND_LOCAL_STORAGE_KEY` in the ignored `.env`. Set `BLOB_CONNECTION_STRING` only for a real private Blob account.
 4. Run `docker compose up --build`. The migration service initializes the schema and Better Auth tables before the API starts. Visit `http://localhost:3000`. The Compose configuration is loopback-only and uses a local storage emulator key provided through the ignored environment file. It is not a public deployment configuration.
 
 The dedicated development Neon project created during implementation is `docground-virallens` (ID `flat-union-27227865`, database `docground`). Retrieve its credentials from the Neon console; the repository contains no database URI or API secrets. Migrations 001–003 have been applied and their checksums verified against the source on this existing project. Migration 003 removes the fixed vector dimension while preserving existing embeddings.
@@ -59,7 +59,7 @@ Visit `http://localhost:3000` (not a different port or host). Next.js forwards `
 
 To stop development, use Ctrl+C in the frontend/API terminals and `docker compose -f compose.yaml -f compose.dev.yaml stop` for infrastructure. To return to the full stack, stop both native processes first and run `docker compose up --build`. Never use `down -v` unless intentionally removing the local file data. Rebuild the worker with `npm run dev:infra` after changing its backend/shared source.
 
-For fully native worker development on Linux/WSL, install `poppler-utils`, `tesseract-ocr` and `tesseract-ocr-eng`, and run `npm run dev:worker` instead of the Docker worker; do not run both unintentionally. Native Windows execution requires equivalent executables on PATH. Use Node 22.16+. The first successful local `npm install` should generate a lockfile; review and commit it, then use `npm ci` for reproducible installs. `npm run typecheck` and `npm run build` are separate release checks.
+For fully native worker development on Linux/WSL, install `poppler-utils`, `tesseract-ocr` and `tesseract-ocr-eng`, and run `npm run dev:worker` instead of the Docker worker; do not run both unintentionally. Native Windows execution requires equivalent executables on PATH. Use Node 22.16+. Use the committed package-lock.json and `npm ci` for reproducible installs. The complete-release installer preserves the exact unchanged lockfile from the existing reviewed Git commit. `npm run typecheck` and `npm run build` are separate release checks.
 
 ## Switching an existing installation to Cloudflare
 
@@ -73,6 +73,8 @@ For fully native worker development on Linux/WSL, install `poppler-utils`, `tess
 The selected models are BGE-M3 (`@cf/baai/bge-m3`, 1024 dimensions) and Llama 3.3 70B Instruct (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`). Embedding requests use the OpenAI-compatible Workers AI endpoint; generation uses the native schema-constrained JSON endpoint, with local Zod validation and the existing evidence-verification pipeline. No automatic cross-provider fallback. Authentication and quota exhaustion are non-retryable until corrected; transient capacity failures use bounded retry. All operational error messages are sanitized. Cloudflare Free has a shared daily quota; public review use must be monitored, and actual model behavior must be tested. Local Azurite is not cloud storage. Private Supabase and free Render deployment are prepared separately; no R2 subscription is needed.
 
 ## Architecture
+
+The deployed reviewer configuration uses the static Next.js export served by Express on the same HTTPS origin, plus a supervised ingestion worker in the existing Render Free Docker service. The local Compose arrangement shown below uses a reverse proxy, Next.js, Express, a worker and an Azurite emulator. Production uses Neon and private Supabase object storage instead of local Blob storage. No new infrastructure is needed for this release.
 
 ```mermaid
 flowchart LR
@@ -137,3 +139,8 @@ See [Library routing and production boundaries](docs/library-routing.md) for rou
 ## Zero-payment hosted reviewer deployment
 
 The optional `Dockerfile.render` and `render.yaml` target a single Render Free web service with a static Next.js export, Express API, durable native PDF worker, private Supabase Storage, the existing Neon database and Cloudflare Workers AI. The operator cutover preserves local Azurite data and copies required files to the private bucket. Do not run the local API or worker using Azurite while the same database is serving the cloud deployment. Read [the one-pass release guide](DEPLOY_NOW.md) before creating resources; keep all plans free and never add a payment method. The production profile has stricter resource limits and still requires a real build and hosted smoke test.
+
+
+## Conversational and evidence release
+
+A follow-up no longer depends on an LLM rewriting the user's question. A server-owned recent verified turn supplies subject and document references. The original question is retained, prior cited chunks are re-read through the current-version retrieval predicate, and old answer text is never sufficient evidence. When a current source proves a single unit rate and the user supplies a compatible quantity, code evaluates the decimal multiplication; compatible named-source prices can likewise be compared directly. General claims still require exact quotations and independent semantic verification. See [release validation](docs/release-validation.md) for the boundaries, checks and remaining risks.
