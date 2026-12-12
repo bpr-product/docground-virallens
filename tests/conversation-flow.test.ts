@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {contentScope,contextualQuestion,contextualTurn,routeQuestion,guidanceFor,provenanceAnswer,type DocumentContext,type HistoryTurn} from '../packages/rag/routing.ts';
-import {answerFromEvidence} from '../packages/rag/answering.ts';
+import {answerFromEvidence,reviewedSubset} from '../packages/rag/answering.ts';
+import {intentInput,validateIntent,routeFromIntent,plannedReference,attributedReply,conversationReply,plannedQuery,plannedPrompt,plannedCoverage,type IntentPlan} from '../packages/rag/intent.ts';
 import {groundedUnitCost,groundedPriceComparison} from '../packages/rag/grounded-cost.ts';
 import {multiplyDecimal,subtractDecimal,checkExplicitCalculations} from '../packages/rag/calculations.ts';
 import {screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
@@ -158,4 +159,60 @@ test('source attribution preserves all pages and all documents, including partia
         const a=provenanceAnswer(prior,docs);assert.equal(a.status,'guidance');assert.equal(a.citations.length,0);
         if(prior?.status==='metadata') assert.match(a.explanation,/library records/);
     }
+});
+
+const semanticPlan=(overrides:Partial<IntentPlan>={}):IntentPlan=>({intent:'content',reference:'independent',mode:'direct',query:'',reply:'',turn:0,quote:'',...overrides});
+test('semantic planner has no PDF text or database identifiers and resolves typed operations, not canned questions',()=>{
+    const a:Answer={status:'answered',claims:[{text:'Private PDF fact: 1450',citationIds:[citation.id]}],citations:[citation],explanation:''};
+    const input=intentInput('What is the implication?',docs,[{question:'What does this mean?',answer:a}]);
+    assert.equal(input.turns[0]!.turn,1);assert.deepEqual(input.turns[0]!.sources,[docs[0]!.name]);
+    const encoded=JSON.stringify(input);
+    assert.doesNotMatch(encoded,/Private PDF fact|catalog-chunk|cite-1|Unit price \(INR\)/);
+    for(const field of ['count','list','inventory','updates','uploaded','version_uploaded','status','pages','size'] as const)assert.deepEqual(routeFromIntent(validateIntent(semanticPlan({intent:field}))),{kind:'metadata',field});
+    assert.deepEqual(routeFromIntent(semanticPlan({intent:'discovery',query:'roof geometry'})),{kind:'discovery',topic:'roof geometry'});
+    assert.deepEqual(routeFromIntent(semanticPlan({intent:'provenance'})),{kind:'provenance'});
+    assert.throws(()=>validateIntent(semanticPlan({intent:'discovery'})),/invalid operation/);
+    assert.throws(()=>validateIntent(semanticPlan({intent:'social',reply:''})),/invalid operation/);
+    assert.throws(()=>validateIntent(semanticPlan({intent:'recall',turn:9,quote:'name'})),/invalid operation/);
+});
+test('semantic follow-ups use current verified subject without needing a fixed wording match',()=>{
+    const q='Expand on point two in plain language';
+    const plan=semanticPlan({reference:'previous',mode:'rephrase',query:'roofing sheet RF-240 pricing'});
+    const scope=contentScope(q,docs,[previous],null,plannedReference(plan));
+    assert.deepEqual(scope,{scope:['catalog'],clarify:false});
+    assert.equal(contextualTurn(q,docs,[previous],scope.scope,plannedReference(plan)),previous);
+    assert.equal(contentScope(q,[{...docs[0]!,versionId:'old'},...docs.slice(1)],[previous],null,plannedReference(plan)).clarify,true);
+    assert.equal(contentScope('Explain Missing.pdf',docs,[previous],null,plannedReference(plan)).clarify,true);
+    const context=contextualQuestion(q,previous);
+    assert.ok(plannedQuery(q,context.query,plan).startsWith(q));
+    assert.match(plannedQuery(q,context.query,plan),/RF-240/);
+    assert.match(plannedPrompt(context.prompt,plan),/Current user question/);
+    assert.match(plannedPrompt(context.prompt,plan),/freshly retrieved/);
+    assert.equal(plannedCoverage(semanticPlan({mode:'comparison'}),3),'document');
+    assert.equal(plannedCoverage(semanticPlan({mode:'overview'}),1),'page');
+});
+test('conversation recall verifies user-authored history, provenance selects real replies, auxiliary replies do not replace subject',()=>{
+    const answered:Answer={status:'answered',claims:[{text:previous.answer,citationIds:[citation.id]}],citations:[citation],explanation:''};
+    const social:Answer={status:'guidance',claims:[],citations:[],explanation:'Nice to meet you!'};
+    const history=[{question:'I go by Arun',answer:social},{question:previous.question,answer:answered},{question:'Thank you',answer:social}];
+    assert.match(conversationReply(semanticPlan({intent:'recall',turn:1,quote:'I go by Arun'}),history).explanation,/I go by Arun/);
+    assert.equal(conversationReply(semanticPlan({intent:'recall',turn:1,quote:'I go by somebody else'}),history).status,'clarification_required');
+    assert.equal(attributedReply(history),answered);
+    assert.equal(attributedReply(history,9),undefined);
+    const unknown:Answer={status:'insufficient_evidence',claims:[],citations:[],explanation:''};
+    assert.equal(attributedReply([...history,{question:'Unknown fact?',answer:unknown}]),unknown);
+    const aux:HistoryTurn={...previous,question:'Could you point me to the passage?',contextRole:'auxiliary'};
+    assert.equal(contextualTurn(followup,docs,[previous,aux],null),previous);
+});
+test('broad analysis retains independently supported claims after bounded repair, never an unsupported claim or partial comparison',async()=>{
+    const draft:AnswerDraft={status:'answered',claims:[{text:'RF-240 is priced at 1,450 INR per sheet.',supports:[{evidenceId:'E1',quote:'Unit price (INR): 1,450'}]},{text:'The sheets require no maintenance.',supports:[{evidenceId:'E1',quote:'Unit: sheet'}]}],explanation:''};
+    const provider={draft:async()=>draft,verify:async()=>{throw Error('Unexpected redundant review')},review:async()=>[true,false]};
+    const result=await answerFromEvidence('Explain the material characteristics',[row],provider,{mode:'analysis'});
+    assert.equal(result.stage,'verified_partial');assert.equal(result.answer.claims.length,1);assert.equal(result.answer.citations.length,1);
+    assert.match(result.answer.claims[0]!.text,/1,450/);assert.doesNotMatch(result.answer.claims[0]!.text,/maintenance/);
+    assert.equal(result.answer.citations[0]!.claimIndex,0);
+    const compared=await answerFromEvidence('Compare material characteristics',[row],provider,{mode:'comparison'});
+    assert.equal(compared.answer.status,'insufficient_evidence');
+    const remapped=reviewedSubset({status:'answered',claims:[{text:'a',citationIds:['a']},{text:'b',citationIds:['b']}],citations:[{...citation,id:'a',claimIndex:0},{...citation,id:'b',claimIndex:1}],explanation:''},[false,true]);
+    assert.deepEqual(remapped.claims.map(c=>c.text),['b']);assert.equal(remapped.citations[0]!.claimIndex,0);
 });
