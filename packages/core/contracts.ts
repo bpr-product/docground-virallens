@@ -21,7 +21,7 @@ export type Answer = {
     status: AnswerDraft['status'] | 'guidance' | 'metadata' | 'invalidated';
     invalidationReason?: 'replaced' | 'deleted';
     /** Server-owned discourse role, persisted in the existing answer JSON. */
-    contextRole?: 'auxiliary' | 'discovery';
+    contextRole?: 'auxiliary' | 'discovery' | 'provenance';
     claims: {
         text: string;
         citationIds: string[];
