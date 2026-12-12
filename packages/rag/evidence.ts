@@ -170,7 +170,8 @@ export function selectDiscoveryEvidence<T extends Omit<Evidence,'id'>>(rows: T[]
 export function coverageMode(question: string, scopedDocuments: number | null): 'document' | 'page' | null {
     const compare=/\b(?:compare|comparison|versus|vs\.?|differences? between|similarities|across|both|each)\b/i.test(question);
     const overview=/\b(?:summari[sz]e|summary|overview|architecture|archtecture|key points|main points|complete workflow|what .{0,100} about)\b/i.test(question);
-    if (!compare&&!overview) return null;
+    const metrics=/\b(?:entire|full|complete|all)\b.{0,60}\b(?:measurements?|dimensions?|specifications?|parameters?)\b/i.test(question);
+    if (!compare&&!overview&&!metrics) return null;
     return scopedDocuments===1?'page':'document';
 }
 export function prioritizeCoverage<T extends {id:string;documentId:string;pageNumber:number}>(ranked:T[],mode:'document'|'page',limit=12):T[]{

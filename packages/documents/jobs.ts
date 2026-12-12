@@ -128,7 +128,7 @@ async function ingest(job: Job, signal: AbortSignal) {
         throw new Error('Incomplete index'); const warnings=indexWarnings(v.warnings,Number(check.missing));const status=searchableStatus(warnings); if (v.active_version_id)
         await tx.query(`UPDATE docground.versions SET status='superseded' WHERE id=$1`, [v.active_version_id]); await tx.query(`UPDATE docground.versions SET status=$2,error_code=NULL,warnings=$3 WHERE id=$1`, [job.version_id, status,JSON.stringify(warnings)]); await tx.query(`UPDATE docground.documents SET active_version_id=$2,pending_version_id=NULL,status=$3,updated_at=now() WHERE id=$1`, [job.document_id, job.version_id, status]); await bumpRevision(tx, job.workspace_id); await complete(tx, job);
         if(Number(check.missing)>0){
-            await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,available_at,last_error) VALUES($1,$2,$3,'ingest',now()+interval '5 minutes','AI_CIRCUIT_OPEN') ON CONFLICT DO NOTHING`,[job.workspace_id,job.document_id,job.version_id]);
+            await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,available_at,last_error) VALUES($1,$2,$3,'ingest',now()+interval '5 minutes','AI_INDEX_INCOMPLETE') ON CONFLICT DO NOTHING`,[job.workspace_id,job.document_id,job.version_id]);
             trace('ingest.repair_queued',{missing:Number(check.missing)});
         }
         return { status, total: Number(check.total), missing: Number(check.missing), warnings }; });

@@ -135,3 +135,13 @@ test('parts catalogs and scoped exact-rate retrieval support units and reject co
     assert.equal(groundedUnitCost(follow,{...previous,answer:'The unit rate for TX-840 is 3,150 INR per box.'},[e]),null);
     assert.equal(groundedUnitCost(follow,previous,[{...e,chunkId:'unrelated'}]),null);
 });
+
+test('retrieval notes separate incomplete semantics from extraction warnings and unrelated sources',async()=>{
+    const {answerCoverageNotes}=await import('../packages/rag/coverage.ts');
+    const base={id:'doc',name:'catalog.pdf',status:'partial',embedding_model:'space',warnings:[semanticWarning]};
+    const diagram={...base,id:'diagram',name:'diagram.pdf',warnings:[semanticWarning,'Layout uncertain']};
+    const notes=answerCoverageNotes({vectorUsed:false,activeModel:'space',documents:[base,diagram],citedIds:['doc'],broad:false,answered:true});
+    assert.equal(notes.length,1);assert.match(notes[0]!,/Semantic search/);assert.doesNotMatch(notes.join(' '),/diagram.pdf|extraction may be incomplete/);
+    const broad=answerCoverageNotes({vectorUsed:true,activeModel:'space',documents:[base,diagram],citedIds:['doc'],broad:true,answered:true});
+    assert.match(broad.join(' '),/2 documents/);assert.match(broad.join(' '),/diagram.pdf/);
+});
