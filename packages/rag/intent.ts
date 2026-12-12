@@ -3,7 +3,7 @@ import { AppError } from '../core/errors.ts';
 import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type Route } from './routing.ts';
 import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,type LibraryQuery } from './library-query.ts';
 
-export const intents = ['content','count','list','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','discovery','provenance','social','recall','capability','clarify','outside_scope'] as const;
+export const intents = ['content','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','provenance','social','recall','capability','clarify','outside_scope'] as const;
 export const references = ['independent','previous','previous_set'] as const;
 export const answerModes = ['direct','overview','comparison','analysis','calculation','rephrase'] as const;
 export type AnswerMode = typeof answerModes[number];
@@ -32,7 +32,7 @@ export function intentInput(question: string, documents: DocumentContext[], hist
 }
 export type IntentInput = ReturnType<typeof intentInput>;
 
-export function validateIntent(plan: IntentPlan): IntentPlan {
+export function validateIntent(plan: IntentPlan,input?:IntentInput): IntentPlan {
     // The provider schema enforces the closed enums and length/type limits.
     // Reject inconsistent operations; never invent a replacement answer.
     if (!intents.includes(plan.intent)||!references.includes(plan.reference)||!answerModes.includes(plan.mode)
@@ -41,21 +41,35 @@ export function validateIntent(plan: IntentPlan): IntentPlan {
         || typeof plan.reply!=='string'||plan.reply.length>400
         || typeof plan.quote!=='string'||plan.quote.length>700
         || ((plan.intent==='social'||plan.intent==='clarify')&&!plan.reply.trim())
-        || (plan.intent==='discovery'&&!plan.query.trim())
         || !libraryOperations.includes(plan.libraryOperation)||!libraryMetrics.includes(plan.libraryMetric)||!libraryFilters.includes(plan.libraryFilter)||!libraryOrders.includes(plan.libraryOrder)||!Number.isInteger(plan.libraryLimit)||plan.libraryLimit<0||plan.libraryLimit>100
         || (plan.intent==='library_query'&&plan.libraryOperation==='sum'&&!['pages','size'].includes(plan.libraryMetric))
         || (plan.intent==='recall'&&(!plan.turn||!plan.quote.trim())))
         throw new AppError(503,'AI_INVALID_RESPONSE','The conversation planner returned an invalid operation. Please retry.',true);
+    if(plan.intent==='library_query'){
+        // A document set is selected from actual catalog records unless the
+        // user explicitly supplies a condition about PDF subject matter.
+        // The condition is a verbatim user span, never a fabricated topic.
+        // The provider independently verifies its meaning before execution.
+        const topic=plan.quote.trim();
+        const reject=(reason:string):never=>{throw new AppError(503,'AI_INVALID_RESPONSE',reason,true);};
+        if(plan.query.trim())reject('Document selection must use quote for an optional content predicate, not a generated search query.');
+        if(topic){
+            if(topic.length>400)reject('The content predicate exceeds the supported length.');
+            const source=plan.turn&&plan.reference!=='independent'?input?.turns[plan.turn-1]?.question:input?.question;
+            if(!source||!source.includes(topic))reject('The content predicate must be an exact span of the current question or the explicitly referenced user turn.');
+            if(!['list','count'].includes(plan.libraryOperation)||plan.libraryFilter!=='all'||plan.libraryMetric!=='name'||plan.libraryLimit!==0)
+                reject('A content-filtered set supports an unbounded list/count only. Do not silently ignore other requested constraints; clarify if needed.');
+        }
+    }
     return plan;
 }
 
 export function routeFromIntent(plan: IntentPlan): Route {
     switch(plan.intent){
         case 'content': return {kind:'content'};
-        case 'discovery': return {kind:'discovery',topic:plan.query.trim().slice(0,400)};
         case 'provenance': return {kind:'provenance'};
-        case 'library_query':return {kind:'library_query',query:{operation:plan.libraryOperation,metric:plan.libraryMetric,filter:plan.libraryFilter,order:plan.libraryOrder,limit:plan.libraryLimit}};
-        case 'count': case 'list': case 'inventory': case 'updates':
+        case 'library_query':return plan.quote.trim()?{kind:'discovery',topic:plan.quote.trim()}:{kind:'library_query',query:{operation:plan.libraryOperation,metric:plan.libraryMetric,filter:plan.libraryFilter,order:plan.libraryOrder,limit:plan.libraryLimit}};
+        case 'inventory': case 'updates':
         case 'uploaded': case 'version_uploaded': case 'status': case 'pages': case 'size':
             return {kind:'metadata',field:plan.intent};
         default:return {kind:'guidance'};
@@ -119,11 +133,12 @@ export function plannedCoverage(plan:IntentPlan|undefined,ready:number):'page'|'
 /** Only stable, unambiguous operations bypass semantic planning. In
  * particular, a regex for "uploaded" or "status" must not swallow a mixed
  * natural-language question. The legacy parser remains for cheap exact
- * inventory/help/discovery operations and historical compatibility. */
+ * inventory/help operations and historical compatibility. Discovery must
+ * pass the same semantic content-predicate contract as other set queries. */
 export function initialRoute(question:string):Route{
     const route=routeQuestion(question);
     if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))return route;
     if(route.kind==='guidance'&&isCapabilityQuestion(question))return route;
-    if(route.kind==='provenance'||route.kind==='discovery')return route;
+    if(route.kind==='provenance')return route;
     return {kind:'content'};
 }

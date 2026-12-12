@@ -167,10 +167,10 @@ test('semantic planner has no PDF text or database identifiers and resolves type
     assert.equal(input.turns[0]!.turn,1);assert.deepEqual(input.turns[0]!.sources,[docs[0]!.name]);
     const encoded=JSON.stringify(input);
     assert.doesNotMatch(encoded,/Private PDF fact|catalog-chunk|cite-1|Unit price \(INR\)/);
-    for(const field of ['count','list','inventory','updates','uploaded','version_uploaded','status','pages','size'] as const)assert.deepEqual(routeFromIntent(validateIntent(semanticPlan({intent:field}))),{kind:'metadata',field});
-    assert.deepEqual(routeFromIntent(semanticPlan({intent:'discovery',query:'roof geometry'})),{kind:'discovery',topic:'roof geometry'});
+    for(const field of ['inventory','updates','uploaded','version_uploaded','status','pages','size'] as const)assert.deepEqual(routeFromIntent(validateIntent(semanticPlan({intent:field}))),{kind:'metadata',field});
+    assert.deepEqual(routeFromIntent(validateIntent(semanticPlan({intent:'library_query',quote:'roof geometry'}),intentInput('Which files discuss roof geometry?',docs,[]))),{kind:'discovery',topic:'roof geometry'});
     assert.deepEqual(routeFromIntent(semanticPlan({intent:'provenance'})),{kind:'provenance'});
-    assert.throws(()=>validateIntent(semanticPlan({intent:'discovery'})),/invalid operation/);
+    assert.throws(()=>validateIntent(semanticPlan({intent:'library_query',quote:'unrequested topic'}),input),/exact span/);
     assert.throws(()=>validateIntent(semanticPlan({intent:'social',reply:''})),/invalid operation/);
     assert.throws(()=>validateIntent(semanticPlan({intent:'recall',turn:9,quote:'name'})),/invalid operation/);
 });
@@ -252,4 +252,35 @@ test('computed library results provide only the selected subjects to follow-ups 
     assert.deepEqual(contentScope('Summarize the one you selected',docs,[turn],null,'previous'),{scope:['roof'],clarify:false});
     const input=intentInput('Summarize it',docs,[{question:turn.question,answer:result}]);
     assert.deepEqual(input.turns[0]!.sources,['Roof.pdf']);
+});
+
+test('document selection is one operation with an optional explicit content predicate, never discovery by default',()=>{
+    // These are plan-execution contract tests, not phrase-specific routing
+    // rules. The hosted verifier separately checks real model interpretation.
+    const inventoryPlan=semanticPlan({intent:'library_query'});
+    for(const question of ['what are the documents we have ?','give the docuemets list','Could I see everything I have added?','Which files are currently in the collection?']){
+        const plan=validateIntent(inventoryPlan,intentInput(question,docs,[]));
+        assert.deepEqual(routeFromIntent(plan),{kind:'library_query',query:{operation:'list',metric:'name',filter:'all',order:'asc',limit:0}});
+    }
+    const contentInput=intentInput('How many reports concern roof geometry?',docs,[]);
+    const contentPlan=semanticPlan({intent:'library_query',libraryOperation:'count',quote:'roof geometry'});
+    assert.deepEqual(routeFromIntent(validateIntent(contentPlan,contentInput)),{kind:'discovery',topic:'roof geometry'});
+    assert.equal(initialRoute('Which documents are related to roof geometry?').kind,'content');
+    assert.equal(initialRoute('How many partially searchable documents do I have?').kind,'content');
+    assert.throws(()=>validateIntent({...inventoryPlan,query:'our documents'},contentInput),/optional content predicate/);
+    assert.throws(()=>validateIntent({...contentPlan,quote:'financial results'},contentInput),/exact span/);
+    assert.throws(()=>validateIntent({...contentPlan,libraryFilter:'failed'},contentInput),/unbounded list\/count/);
+    assert.throws(()=>validateIntent({...contentPlan,libraryLimit:1},contentInput),/unbounded list\/count/);
+    const prior={question:'Which reports discuss roof geometry?',answer:{status:'answered',claims:[],citations:[],explanation:''} as Answer};
+    const referenced=intentInput('How many of those?',docs,[prior]);
+    assert.deepEqual(routeFromIntent(validateIntent({...contentPlan,reference:'previous_set',turn:1},referenced)),{kind:'discovery',topic:'roof geometry'});
+    assert.throws(()=>validateIntent({...contentPlan,reference:'independent',turn:1},referenced),/exact span/);
+    const records:LibraryRow[]=[...docs,{id:'failed',name:'Failed.pdf',status:'failed',versionId:'v1'}].map(d=>({...d,firstUploadedAt:null,versionUploadedAt:null,pageCount:null,byteSize:null,versionNumber:1}));
+    const route=routeFromIntent(validateIntent(inventoryPlan,intentInput('Show the collection',docs,[])));
+    assert.equal(route.kind,'library_query');
+    if(route.kind!=='library_query')throw Error('Wrong operation');
+    const result=queryLibrary(route.query,records);
+    assert.equal(result.status,'metadata');assert.equal(result.citations.length,0);assert.equal(result.subjectSources?.length,4);
+    assert.ok(result.claims.some(c=>c.text.includes('Failed.pdf')));
+    assert.match(queryLibrary(route.query,[]).claims[0]!.text,/^0 uploaded documents/);
 });
