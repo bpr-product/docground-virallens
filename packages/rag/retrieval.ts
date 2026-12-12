@@ -11,9 +11,9 @@ type Hit = Omit<Evidence, 'id'> & {
     lexicalRank?: number;
 };
 const source = `SELECT c.id,c.id AS "chunkId",d.id AS "documentId",v.id AS "versionId",d.name AS "documentName",c.page_number AS "pageNumber",c.content,c.kind,c.ordinal,c.source->>'method' AS "extractionMethod" FROM docground.chunks c JOIN docground.versions v ON v.workspace_id=c.workspace_id AND v.id=c.version_id JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id AND d.active_version_id=v.id WHERE c.workspace_id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND v.embedding_model=$3 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$4 AND ($2::uuid[] IS NULL OR d.id=ANY($2))`;
-export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = []): Promise<Evidence[]> {
+export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query, searchableCount: number | null = scope?.length ?? null, pinnedChunkIds: string[] = [], plannedMode:'document'|'page'|null=null): Promise<Evidence[]> {
     const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions];
-    const mode=coverageMode(originalQuery,searchableCount);
+    const mode=coverageMode(originalQuery,searchableCount)??plannedMode;
     const semanticSource=source.replace(' FROM docground.chunks', ',CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance FROM docground.chunks');
     // One bounded result set, not one provider request per document. The partition
     // keys below are fixed constants, never user-provided SQL.
