@@ -1,6 +1,7 @@
 import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { trace, traceContent, traced } from '../core/trace.ts';
 import { abstain, validateDraft, type Evidence } from './evidence.ts';
+import { checkExplicitCalculations } from './calculations.ts';
 
 /** Only fixed, non-factual greetings bypass document retrieval. */
 export function isGreeting(question: string): boolean {
@@ -35,7 +36,10 @@ export async function answerFromEvidence(question: string, evidence: Evidence[],
         trace('answer.citation_validation', { attempt, draftClaims, validClaims: answer.claims.length, status: answer.status });
         if (answer.claims.length) {
             // Repair must not silently resolve a previously reported conflict.
-            if (conflictSeen && answer.status !== 'conflicting_evidence') {
+            if (!checkExplicitCalculations(question,answer.claims.map(c=>c.text))) {
+                trace('answer.calculation_rejected',{attempt});
+                reason='unsupported_claims';
+            } else if (conflictSeen && answer.status !== 'conflicting_evidence') {
                 reason = 'unsupported_claims';
             } else if (await traced('answer.verify', { attempt, claims: draftClaims }, () => provider.verify(draft, evidence, question))) {
                 const explanation = [answer.explanation, isOverviewQuestion(question) ? 'This overview is limited to the information supported by the retrieved excerpts.' : ''].filter(Boolean).join(' ');

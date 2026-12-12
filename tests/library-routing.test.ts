@@ -35,7 +35,7 @@ test('explicit referential follow-ups can narrow retrieval but comparisons canno
     assert.deepEqual(referencedScope('What is that property address?',docs,history,null),[roof.id]);
     assert.equal(referencedScope('Compare that property with other documents',docs,history,null),null);
     assert.equal(referencedScope('What is the price of RF-240?',docs,history,null),null);
-    assert.equal(referencedScope('What does that report and handbook.pdf say?',docs,history,null),null);
+    assert.deepEqual(referencedScope('What does that report and handbook.pdf say?',docs,history,null),[other.id,roof.id]);
 });
 test('metadata answer uses accepted timestamp and retains version dependencies without PDF citations',()=>{
     const result=metadataAnswer('uploaded',docs,roof.id);
@@ -88,4 +88,29 @@ test('server quotes selected original excerpts and retains independently verifie
     assert.equal(r.status,'answered');assert.equal(r.citations.length,1);assert.equal(r.citations[0]!.documentId,roof.id);assert.equal(r.citations[0]!.quote,evidence[0]!.content);
     const invalid=await discover('property measurement',evidence,3,{propose:async()=>[{evidenceId:'E1'},{evidenceId:'E3'}],verify:async()=>true,review:async()=>[true]});
     assert.equal(invalid.status,'insufficient_evidence');
+});
+
+ test('capability and compound inventory requests use deterministic application records',()=>{
+    assert.deepEqual(routeQuestion('what can you do ?'),{kind:'guidance'});
+    assert.match(guidanceFor('what can you do ?').explanation,/Answer details/);
+    assert.deepEqual(routeQuestion('what are the fils i have how many files and how many pages of each files ?'),{kind:'metadata',field:'inventory'});
+    assert.deepEqual(routeQuestion('How many pages does each PDF have?'),{kind:'metadata',field:'inventory'});
+    assert.deepEqual(routeQuestion('How many pages does 73948146.pdf have?'),{kind:'metadata',field:'pages'});
+    assert.deepEqual(routeQuestion('List my files and how many pages of each file'),{kind:'metadata',field:'inventory'});
+    assert.deepEqual(routeQuestion('How many files are referenced in the report?'),{kind:'content'});
+    assert.deepEqual(routeQuestion('What can you do with the contract?'),{kind:'content'});
+    assert.deepEqual(routeQuestion('List my files and explain the roof estimate'),{kind:'content'});
+    const result=metadataAnswer('inventory',[roof,{...failed,pageCount:null}]);
+    assert.match(result.claims[0]!.text,/2 uploaded documents.*1 searchable/);
+    assert.match(result.claims[1]!.text,/73948146\.pdf.*11 pages/);
+    assert.match(result.claims[2]!.text,/page count unavailable/);
+    assert.equal(result.citations.length,0);
+    assert.equal(result.metadataSources?.length,4);
+    assert.deepEqual(new Set(result.metadataSources?.map(s=>s.versionId)),new Set([roof.versionId,failed.versionId]));
+});
+test('file references and comparisons do not expand to unrelated documents',()=>{
+    assert.deepEqual(contentScope('Compare 73948146.pdf and handbook.pdf',docs,history,null),{scope:[roof.id,other.id],clarify:false});
+    assert.equal(contentScope('Compare handbook.pdf and missing.pdf',docs,history,null).clarify,true);
+    assert.deepEqual(contentScope('What is its pitch?',docs,history,null),{scope:[roof.id],clarify:false});
+    assert.equal(contentScope('What is its pitch?',docs,[],null).clarify,true);
 });

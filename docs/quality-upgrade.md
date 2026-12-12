@@ -1,0 +1,32 @@
+# Quality upgrade: grounded answers and evidence inspector
+
+## Release context
+
+The original reviewer release at commit `b47119f` was deployed on Render Free. The operator completed the production typecheck/build, verified copying six existing PDF versions to Supabase, passed 90 deterministic tests, and reported all six hosted smoke checks passing (signup, empty workspaces, ingestion, file and citation isolation, known answer, cleanup). This upgrade is a source patch on top of that release, not a claim that the new version is deployed. It requires no database migration, dependency addition, new provider, or paid service.
+
+## Observed problems and decisions
+
+- The operator's question `what can you do ?` fell into content retrieval. System capability questions now receive a deterministic answer rather than asking a model to search PDFs.
+- `what are the fils i have how many files and how many pages of each files ?` failed. Combined inventory requests now route to scoped library records, with count, filename, page count and processing state; unknown page counts remain unknown. Normalization is limited to common library words rather than rewriting document content or identifiers.
+- The roof measurement answer repeated a source and surfaced eight claims for an existence question. Prompts now request a concise direct answer; the right-side inspector groups identical citations and associates them with the supported claims. Quote highlighting operates on authorized extracted text, not PDF coordinates. The original PDF view opens the cited page using the browser's page fragment; browser behavior must be checked. All source authorization and current-version checks remain server-side.
+- Explicit filenames (including quoted names with spaces) narrow comparison scope; ambiguous or unknown names require clarification. Follow-up references use verified current sources. Broad comparisons and overviews receive document/page diversity in the bounded evidence budget. This does not guarantee exhaustive coverage.
+- Explicit supported binary arithmetic is checked using scaled integer arithmetic before publication; wrong equations trigger bounded repair or abstention. This is not a general-purpose numerical reasoning engine or proof that operands came from correct evidence. Citation validation remains mandatory.
+- The UI removes duplicated evidence cards from the chat and provides a clickable answer and accessible Answer details action, passage/claim relationships, extracted context, document-page view, metadata records and invalidation handling. Library search/status filtering, batch progress and quicker polling of active processing are included. Mobile uses a full-width evidence view. Actual desktop/mobile browser checks remain necessary.
+
+## Verification
+
+Authoring environment: 101 deterministic tests passed, 16 native PDF/OCR parser tests passed. The new hosted verifier is syntax-checked, not executed against this candidate. Changed TypeScript source was syntax-checked, and the arithmetic helper passed standalone strict checking. Dependency-aware typecheck, static Next production build, Docker build and actual browser QA must pass before considering this release ready. The authoring environment cannot reach npm or GitHub's network endpoints directly. No changes to live records or services were made.
+
+Read-only Render baseline for the previously deployed release, 2026-12-12 08:38–09:02 UTC: sampled memory 134–145 MiB, configured limit 512 MiB; sampled CPU peak about 0.0097 cores against a reported 0.15-core limit. These are light-usage samples, not a stress benchmark or a guaranteed capacity estimate. Cold-start behavior, concurrent requests, ingestion of complex PDFs and memory under load remain unmeasured for this candidate.
+
+## Hosted acceptance after manual deployment
+
+Run once against the actual candidate URL:
+
+```powershell
+node scripts/verify-quality.mjs https://docground-review.onrender.com --run
+```
+
+The opt-in test uses new synthetic workspaces and documents only. It measures readiness, ingestion and answer timing, checks capability/inventory routes, numeric answers and cross-document comparisons, attempts an embedded prompt injection, attempts cross-tenant reads/mutations, tests replacement and stale-answer invalidation, and checks deletion and cleanup. It consumes provider quota and can leave synthetic test accounts. It does not certify full security or prove physical erasure from backups. If a test fails, retain the failure and investigate before claiming success. Do not run repeated load tests on the Free plan.
+
+Manual QA: ask the exact operator questions, inspect the evidence panel on desktop and narrow mobile view, select a passage, open the cited original page, verify OCR warnings and insufficient evidence, replace a synthetic document while a panel is open, confirm the old answer cannot reopen its source, and confirm the panel closes on Esc. Test unfamiliar long/table-heavy PDFs and different formulations, not only fixtures. Review Render logs and sampled metrics after the candidate is live.

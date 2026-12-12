@@ -1,7 +1,7 @@
 import type { Tx } from '../database/db.ts';
 import { policy } from '../core/policy.ts';
 import { activeModels } from '../providers/ai.ts';
-import { lexicalQuery, reciprocalRank, selectEvidence, prioritizeHits, identifierPatterns, prioritizeExact, selectDiscoveryEvidence } from './evidence.ts';
+import { lexicalQuery, reciprocalRank, selectEvidence, prioritizeHits, identifierPatterns, prioritizeExact, selectDiscoveryEvidence, coverageMode, prioritizeCoverage } from './evidence.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import type { Evidence } from './evidence.ts';
 type Hit = Omit<Evidence, 'id'> & {
@@ -11,21 +11,29 @@ type Hit = Omit<Evidence, 'id'> & {
     lexicalRank?: number;
 };
 const source = `SELECT c.id,c.id AS "chunkId",d.id AS "documentId",v.id AS "versionId",d.name AS "documentName",c.page_number AS "pageNumber",c.content,c.kind,c.ordinal,c.source->>'method' AS "extractionMethod" FROM docground.chunks c JOIN docground.versions v ON v.workspace_id=c.workspace_id AND v.id=c.version_id JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.id=v.document_id AND d.active_version_id=v.id WHERE c.workspace_id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND v.embedding_model=$3 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$4 AND ($2::uuid[] IS NULL OR d.id=ANY($2))`;
-export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query): Promise<Evidence[]> {
+export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | null, query: string, vector: number[], originalQuery = query, searchableCount: number | null = scope?.length ?? null): Promise<Evidence[]> {
     const args = [workspaceId, scope, activeModels.embedding, activeModels.dimensions];
-    const semantic = await traced('search.semantic', { model: activeModels.embedding, dimensions: vector.length }, () => tx.query<Hit>(`${source.replace(' FROM docground.chunks', ',CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance FROM docground.chunks')} ORDER BY distance NULLS LAST,c.id LIMIT $6`, [...args, `[${vector.join(',')}]`, policy.candidatesPerSearch]));
+    const mode=coverageMode(originalQuery,searchableCount);
+    const semanticSource=source.replace(' FROM docground.chunks', ',CASE WHEN vector_dims(c.embedding)=$4 THEN c.embedding <=> $5::vector END AS distance FROM docground.chunks');
+    // One bounded result set, not one provider request per document. The partition
+    // keys below are fixed constants, never user-provided SQL.
+    const partition=mode==='page'?'"documentId","pageNumber"':'"documentId"';
+    const semanticSql=mode?`WITH scored AS (${semanticSource}), ranked AS (SELECT *,row_number() OVER(PARTITION BY ${partition} ORDER BY distance NULLS LAST,id) AS coverage_pos FROM scored) SELECT * FROM ranked ORDER BY coverage_pos,distance NULLS LAST,id LIMIT $6`:`${semanticSource} ORDER BY distance NULLS LAST,c.id LIMIT $6`;
+    const semantic = await traced('search.semantic', { model: activeModels.embedding, dimensions: vector.length, coverageMode:mode }, () => tx.query<Hit>(semanticSql, [...args, `[${vector.join(',')}]`, policy.candidatesPerSearch]));
     const lexical = lexicalQuery(originalQuery === query ? query : `${originalQuery} ${query}`);
     const nameVector = `to_tsvector('simple',regexp_replace(d.name,'[^[:alnum:]]+',' ','g'))`;
     const keywords = lexical ? await traced('search.keyword', { query: traceContent(lexical) }, () => tx.query<Hit>(`${source} AND (c.search_vector @@ websearch_to_tsquery('simple',$5) OR ${nameVector} @@ websearch_to_tsquery('simple',$5)) ORDER BY (c.search_vector @@ websearch_to_tsquery('simple',$5)) DESC,ts_rank_cd(c.search_vector,websearch_to_tsquery('simple',$5)) DESC,ts_rank_cd(${nameVector},websearch_to_tsquery('simple',$5)) DESC,c.ordinal,c.id LIMIT $6`, [...args, lexical, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
     const patterns = identifierPatterns(originalQuery);
     const exact = patterns.length ? await traced('search.exact_identifier', { identifiers: patterns.length }, () => tx.query<Hit>(`${source} AND c.content ~* ANY($5::text[]) ORDER BY (c.kind='table') DESC,c.ordinal,c.id LIMIT $6`, [...args, patterns, policy.candidatesPerSearch])) : { rows: [] as Hit[] };
-    const ranked = prioritizeExact<Hit>(exact.rows, reciprocalRank<Hit>([semantic.rows, keywords.rows]));
+    const fused=reciprocalRank<Hit>([semantic.rows,keywords.rows]);
+    const ranked = mode?prioritizeCoverage(prioritizeExact<Hit>(exact.rows,fused),mode):prioritizeExact<Hit>(exact.rows,fused);
     const summarize = (rows: Hit[]) => rows.map((r, index) => ({ rank: index + 1, distance: r.distance, chunkId: r.chunkId, page: r.pageNumber, ordinal: r.ordinal, kind: r.kind, documentId: r.documentId, chars: r.content.length, preview: traceContent(r.content) }));
     trace('search.candidates', { semantic: semantic.rows.length, keyword: keywords.rows.length, exact: exact.rows.length, merged: ranked.length, semanticHits: summarize(semantic.rows.slice(0, 10)), keywordHits: summarize(keywords.rows.slice(0, 10)), exactHits: summarize(exact.rows) });
     // Expand nearby text only after ranking. All expansion uses the identical eligibility predicate.
-    const seeds = ranked.slice(0, 8);
+    const seeds = ranked.slice(0, mode?12:8);
     const neighbors = seeds.length ? await tx.query<Hit>(`${source} AND EXISTS(SELECT 1 FROM jsonb_to_recordset($5::jsonb) AS s(version_id uuid,ordinal int) WHERE c.version_id=s.version_id AND abs(c.ordinal-s.ordinal)<=1) ORDER BY c.version_id,c.ordinal LIMIT 24`, [...args, JSON.stringify(seeds.map(s => ({ version_id: s.versionId, ordinal: s.ordinal })))]) : { rows: [] as Hit[] };
-    const evidence = selectEvidence(prioritizeHits<Hit>(ranked, neighbors.rows), policy.evidenceChars);
+    const ordered=prioritizeHits<Hit>(ranked, neighbors.rows, mode?12:8);
+    const evidence = selectEvidence(ordered, policy.evidenceChars);
     trace('search.evidence', { neighborCount: neighbors.rows.length, count: evidence.length, characters: evidence.reduce((n,e) => n + e.content.length, 0), pages: [...new Set(evidence.map(e => e.pageNumber))], sources: evidence.map(e => ({ id: e.id, chunkId: e.chunkId, documentId: e.documentId, versionId: e.versionId, page: e.pageNumber, kind: e.kind, chars: e.content.length, preview: traceContent(e.content) })) });
     return evidence;
 }

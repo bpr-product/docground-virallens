@@ -101,3 +101,11 @@ test('only questions that may depend on prior context are sent for rewriting', (
     assert.equal(needsQuestionContext('Explain the complete system architecture.'), false);
     assert.equal(needsQuestionContext('How much does it cost?'), true);
 });
+
+ test('deterministic arithmetic guard repairs incorrect explicit multiplication before semantic review',async()=>{
+    const wrong={...supported,claims:[{...supported.claims[0]!,text:'10 × 1,450 = 14,000'}]};
+    const right={...supported,claims:[{...supported.claims[0]!,text:'10 × 1,450 = 14,500'}]};
+    let verifications=0;
+    const result=await answerFromEvidence('Calculate the total cost',evidence,{draft:async(_q,_e,reason)=>reason?right:wrong,verify:async()=>{verifications++;return true;}});
+    assert.equal(result.stage,'verified_after_repair');assert.equal(verifications,1);assert.match(result.answer.claims[0]!.text,/14,500/);
+});

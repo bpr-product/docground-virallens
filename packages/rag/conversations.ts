@@ -5,7 +5,7 @@ import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
 import { activeModels, embedTexts, draftAnswer, rewriteQuestion, verifyClaims, reviewClaims, proposeDocumentMatches } from '../providers/ai.ts';
-import { abstain } from './evidence.ts';
+import { abstain, coverageMode } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
@@ -106,7 +106,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         const evidence = await forUser(userId, async (tx, ws) => {
             if (await lockWorkspace(tx, ws) !== start.revision) throw conflict('Your documents changed. Please ask again.');
             await conversation(tx, id);
-            return route.kind === 'discovery' ? retrieveDiscovery(tx, ws, start.effectiveScope, query, embedding) : retrieve(tx, ws, start.effectiveScope, query, embedding, question);
+            return route.kind === 'discovery' ? retrieveDiscovery(tx, ws, start.effectiveScope, query, embedding) : retrieve(tx, ws, start.effectiveScope, query, embedding, question, start.ready);
         });
         dependencies = [...new Set(evidence.map(e => e.versionId))];
         if (route.kind === 'discovery') answer = await discover(route.topic, evidence, start.ready, { propose: proposeDocumentMatches, verify: verifyClaims, review: reviewClaims });
@@ -114,6 +114,10 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             const resolvedQuestion = query === question ? question : `${question}\nResolved retrieval context: ${query}`;
             const result = await answerFromEvidence(resolvedQuestion, evidence, { draft: draftAnswer, verify: verifyClaims });
             answer = result.answer;
+            if (coverageMode(question,start.ready) && answer.claims.length) {
+                const covered=new Set(evidence.map(e=>e.documentId)).size;
+                if (covered<start.ready) answer={...answer,explanation:[answer.explanation,`Retrieved excerpts from ${covered} of ${start.ready} searchable documents; this is not an exhaustive comparison.`].filter(Boolean).join(' ')};
+            }
             trace('rag_answer', { retrievedChunks: evidence.length, retrievedVersions: dependencies.length, partialCoverage: start.partialCount + start.unavailableCount > 0, stage: result.stage, attempts: result.attempts, draftClaims: result.draftClaims, verifiedClaims: answer.claims.length });
         }
         if ((start.partialCount || start.unavailableCount) && answer.claims.length) {
@@ -131,7 +135,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             return existing;
         if (route.kind === 'metadata') {
             const rows = await traced('metadata.read', { field: route.field }, () => libraryRecords(tx, ws, start.scope));
-            const target = route.field === 'count' || route.field === 'list' ? undefined : resolveDocument(question, rows, start.history, start.scope);
+            const target = ['count','list','inventory'].includes(route.field) ? undefined : resolveDocument(question, rows, start.history, start.scope);
             answer = metadataAnswer(route.field, rows, target?.id);
             // Metadata is a point-in-time record. Unlike PDF citations, it can describe a failed upload.
             // Every returned record is tied to a current, accepted version, so existing deletion and
