@@ -94,8 +94,8 @@ export function scopeCoverage(documents: DocumentItem[]) {
 }
 
 export function chatPhaseLabel(phase: ChatPhase): string {
-    if (phase === 'confirming') return 'Answer generated. Checking saved sources…';
-    if (phase === 'recovering') return 'Connection interrupted. Checking whether your answer was saved…';
+    if (phase === 'confirming') return 'Answer ready. Checking saved sources…';
+    if (phase === 'recovering') return 'Connection dropped. Checking whether your answer was saved…';
     return 'Searching and checking your sources…';
 }
 
@@ -107,10 +107,11 @@ const progressLabels:Record<RequestStage,string>={
 export function requestProgressLabel(phase:ChatPhase,stage:RequestStage|null|undefined):string{
     return phase!=='answering'?chatPhaseLabel(phase):stage?progressLabels[stage]??'Working on your question…':'Working on your question…';
 }
-export function chatErrorDetails(error:unknown):{message:string;retry:boolean;reference?:string}{
+export function chatErrorDetails(error:unknown):{message:string;retry:boolean;reference?:string;capacity?:boolean}{
     if(!(error instanceof ApiError))return {message:'The connection was interrupted. Retry will check whether your answer was saved.',retry:true};
     const code=error.code;
     const messages:Record<string,string>={
+        AI_BUSY:'Several questions are being answered right now. Try again shortly.',
         AI_PROVIDER_LIMIT:'The AI provider is restricting requests. Your PDFs are still available. Try again later or open your library.',
         AI_QUOTA_EXHAUSTED:'The AI usage allowance is currently exhausted. Your PDFs and saved answers are still available.',
         AI_BUDGET_EXHAUSTED:'The shared AI allowance is currently in use. Try again later or review your saved answers.',
@@ -123,5 +124,5 @@ export function chatErrorDetails(error:unknown):{message:string;retry:boolean;re
         AI_DEADLINE:'The answer took too long to complete. Try a more specific question.',
         AI_INVALID_RESPONSE:'The answer could not be validated. Try a more specific question; no unverified answer was saved.',
     };
-    return {message:messages[code]??error.message,retry:error.retryable!==false&&!['AI_INPUT_BUDGET','AI_PROVIDER_INPUT_LIMIT','AI_REQUEST_BUDGET','AI_AUTHORIZATION_FAILED','AI_MODEL_UNAVAILABLE','AUTH_REQUIRED','INVALID_INPUT'].includes(code),reference:error.requestId};
+    return {message:messages[code]??error.message,capacity:['AI_BUSY','AI_PROVIDER_LIMIT','AI_QUOTA_EXHAUSTED','AI_BUDGET_EXHAUSTED','AI_RATE_LIMITED','AI_PROVIDER_WINDOW','AI_CIRCUIT_OPEN'].includes(code),retry:error.retryable!==false&&!['AI_INPUT_BUDGET','AI_PROVIDER_INPUT_LIMIT','AI_REQUEST_BUDGET','AI_AUTHORIZATION_FAILED','AI_MODEL_UNAVAILABLE','AUTH_REQUIRED','INVALID_INPUT'].includes(code),reference:error.requestId};
 }
