@@ -27,11 +27,11 @@ try {
         if (!value) continue;
         if (/^(?:DATABASE_URL|MIGRATION_DATABASE_URL)$/.test(name)) {
             try {const url=new URL(value);const pw=decodeURIComponent(url.password);if(pw.length>=12 && !/placeholder|password|replace/i.test(pw)) secretValues.add(pw);} catch {}
-        } else if (/SECRET|TOKEN|API_KEY|INTELLIGENCE_KEY/.test(name) && value.length>=16 && !/replace|your-|placeholder|example|fake|sample/i.test(value)) secretValues.add(value);
+        } else if (/SECRET|TOKEN|API_KEY|INTELLIGENCE_KEY|LOCAL_STORAGE_KEY/.test(name) && value.length>=16 && !/replace|your-|placeholder|example|fake|sample/i.test(value)) secretValues.add(value);
     }
     const list = git(['rev-list','HEAD']).trim().split('\n').filter(Boolean);
     // Scan only text files, not synthetic fixture PDFs. Check current index and all reachable commits.
-    const patterns = [/sb_secret_[A-Za-z0-9_-]{28,}/g,/ghp_[A-Za-z0-9]{30,}/g,/github_pat_[A-Za-z0-9_]{35,}/g,/postgres(?:ql)?:\/\/[^\s"'<>/:@]+:[^\s"'<>/@]+@[^\s"'<>/]+\.neon\.tech/gi,/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g];
+    const patterns = [/(?:AccountKey=|AZURITE_ACCOUNTS:\s*[^\s:]+:)[A-Za-z0-9+/]{40,}={0,2}(?=[;\s'"`]|$)/gi,/sb_secret_[A-Za-z0-9_-]{28,}/g,/ghp_[A-Za-z0-9]{30,}/g,/github_pat_[A-Za-z0-9_]{35,}/g,/postgres(?:ql)?:\/\/[^\s"'<>/:@]+:[^\s"'<>/@]+@[^\s"'<>/]+\.neon\.tech/gi,/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g];
     for(const ref of ['--cached',...list]) {
         const result=spawnSync('git',['grep','-I','-h','-E','-e','.',ref,'--',':!tests/fixtures/*.pdf'],{encoding:'utf8',maxBuffer:32*1024*1024});
         if(![0,1].includes(result.status)) throw new Error('Git text scan failed');

@@ -2,7 +2,7 @@
 
 A private, evidence-first document workspace. Upload a PDF, ask questions, verify the source, replace outdated knowledge, or delete it. Built from scratch for the ViralLens Full Stack Engineer take-home assignment.
 
-**Verification status:** 90 deterministic unit/transport tests and 16 native PDF/OCR tests passed; regressions are documented in [verification](docs/verification.md). The operator confirmed local AI and Supabase connectivity; the three migration checksums and restricted role permissions were verified on the existing Neon database. Actual runtime login, full dependency-aware typecheck/static build, Docker deployment, hosted smoke and remaining lifecycle/security acceptance remain release gates.
+**Verification status:** 90 deterministic unit/transport tests and 16 native PDF/OCR tests passed; regressions are documented in [verification](docs/verification.md). The operator confirmed local AI and Supabase connectivity; the three migration checksums and restricted role permissions were verified on the existing Neon database. The operator confirmed restricted runtime login, all three migration checksums, six checksum-verified PDF copies into private Supabase storage, dependency-aware typechecking, static frontend build and 90/90 deterministic tests before the final Git cleanup. Docker deployment, hosted smoke and remaining lifecycle/security acceptance are still release gates.
 
 **Deploy the zero-payment reviewer version:** [one-pass release guide](DEPLOY_NOW.md).
 
@@ -12,8 +12,8 @@ Requirements: Docker Engine/Compose, a dedicated Neon PostgreSQL database with p
 
 1. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell).
 2. Set `DATABASE_URL` to the Neon connection URI (use `sslmode=require` and a direct endpoint for this initial implementation), `BETTER_AUTH_SECRET` to a cryptographically random value, and `AI_PROVIDER=cloudflare`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to your Workers AI credentials. Use `AI_PROVIDER=openai` and `OPENAI_API_KEY` only if you explicitly prefer the paid alternative. Generate the auth secret with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` or another secure random generator. Do not share or commit `.env`.
-3. Leave Azure Document Intelligence variables unset. Optional paid Azure Layout remains available as an explicit paired configuration, not an automatic fallback. The local Compose storage emulator needs no cloud storage credentials; set `BLOB_CONNECTION_STRING` only for a real private Blob account.
-4. Run `docker compose up --build`. The migration service initializes the schema and Better Auth tables before the API starts. Visit `http://localhost:3000`. The Compose configuration is loopback-only and uses a non-secret local storage emulator key. It is not a public deployment configuration.
+3. Leave Azure Document Intelligence variables unset. Optional paid Azure Layout remains available as an explicit paired configuration, not an automatic fallback. The local Compose emulator needs no cloud account. Generate a local key with `node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"` and set `DOCGROUND_LOCAL_STORAGE_KEY` in your ignored `.env`. Set `BLOB_CONNECTION_STRING` only for a real private Blob account.
+4. Run `docker compose up --build`. The migration service initializes the schema and Better Auth tables before the API starts. Visit `http://localhost:3000`. The Compose configuration is loopback-only and uses a local storage emulator key provided through the ignored environment file. It is not a public deployment configuration.
 
 The dedicated development Neon project created during implementation is `docground-virallens` (ID `flat-union-27227865`, database `docground`). Retrieve its credentials from the Neon console; the repository contains no database URI or API secrets. Migrations 001–003 have been applied and their checksums verified against the source on this existing project. Migration 003 removes the fixed vector dimension while preserving existing embeddings.
 
@@ -36,7 +36,7 @@ npm run dev:infra
 npm test
 ```
 
-Keep the existing Neon URL and auth secret. Use `APP_URL=http://localhost:3000`, `AI_PROVIDER=cloudflare`, and the Cloudflare credentials. See the migration procedure below for an existing installation. Leave `BLOB_CONNECTION_STRING` unset for the local emulator. In development, the native API defaults to the loopback-only emulator published by `compose.dev.yaml`. The Docker worker still uses the internal storage address. If you already use a real private Blob account, configure the same `BLOB_CONNECTION_STRING` for both processes.
+Keep the existing Neon URL and auth secret. Use `APP_URL=http://localhost:3000`, `AI_PROVIDER=cloudflare`, and the Cloudflare credentials. See the migration procedure below for an existing installation. For the local emulator, retain `DOCGROUND_LOCAL_STORAGE_KEY` in `.env` and leave `BLOB_CONNECTION_STRING` unset. In development, the native API defaults to the loopback-only emulator published by `compose.dev.yaml`. The Docker worker still uses the internal storage address. If you already use a real private Blob account, configure the same `BLOB_CONNECTION_STRING` for both processes.
 
 Open separate integrated terminals in VS Code, all in the repository root:
 
