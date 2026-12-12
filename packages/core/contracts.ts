@@ -20,6 +20,8 @@ export type MetadataSource = { documentId: string; versionId: string; documentNa
 export type Answer = {
     status: AnswerDraft['status'] | 'guidance' | 'metadata' | 'invalidated';
     invalidationReason?: 'replaced' | 'deleted';
+    /** Server-owned discourse role, persisted in the existing answer JSON. */
+    contextRole?: 'auxiliary' | 'discovery';
     claims: {
         text: string;
         citationIds: string[];
