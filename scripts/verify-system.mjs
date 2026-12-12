@@ -26,11 +26,22 @@ try{
         stage='open-ended conversation with no PDFs';const empty=await chat(b,null);
         const intro=await ask(b,empty,'You can call me Mira.','semantic_introduction');assert.equal(intro.answer.status,'guidance');assert.equal(intro.answer.citations.length,0);
         const recall=await ask(b,empty,'How did I introduce myself?','semantic_recall');assert.equal(recall.answer.status,'guidance');assert.match(recall.answer.explanation,/Mira/i);assert.equal(recall.answer.citations.length,0);
+        const emptyList=await ask(b,empty,'Could I see the files I have added?','semantic_empty_inventory');assert.equal(emptyList.answer.status,'metadata');assert.equal(emptyList.answer.citations.length,0);assert.match(emptyList.answer.claims.map(c=>c.text).join(' '),/\b0 uploaded documents\b/);
         pass('conversation_without_documents');
     }
     stage='isolated synthetic uploads';const av=await upload(a,1450),bv=await upload(b,990);const ac=await chat(a,av.documentId),bc=await chat(b,bv.documentId);pass('synthetic_isolation_setup');
     stage='two concurrent reviewer requests';const question='What is the price of RF-240?';const [first,second]=await Promise.all([ask(a,ac,question,'cold_a'),ask(b,bc,question,'cold_b')]);answer(first,1450,av.versionId);answer(second,990,bv.versionId);assert.equal((await b.call(`/api/v1/messages/${first.id}/citations/${first.answer.citations[0].id}`)).status,404);pass('concurrent_reviewer_isolation');
     if(conversationChecks){
+        stage='semantic inventory versus content selection';const all=await chat(b,null);
+        for(const q of ['what are the documents we have ?','give the docuemets list','Could I see everything I have added?']){
+            const result=await ask(b,all,q,'semantic_inventory_variation');
+            assert.equal(result.answer.status,'metadata',q);assert.equal(result.answer.citations.length,0);
+            assert.match(result.answer.claims.map(c=>c.text).join(' '),/synthetic-system-rate\.pdf/);
+            assert.deepEqual([...new Set(result.answer.metadataSources.map(s=>s.documentId))],[bv.documentId]);
+        }
+        const topic=await ask(b,all,'Which of my files discusses delivery schedules?','semantic_content_selection');
+        assert.equal(topic.answer.status,'answered');assert.ok(topic.answer.citations.length&&topic.answer.citations.every(c=>c.versionId===bv.versionId));
+        pass('inventory_content_boundary');
         stage='semantic source attribution';const attribution=await ask(b,bc,'Could you point me to the passage behind your figure?','semantic_provenance');assert.equal(attribution.answer.status,'answered');assert.ok(attribution.answer.citations.length&&attribution.answer.citations.every(c=>c.versionId===bv.versionId));assert.notEqual(attribution.answer.citations[0].id,second.answer.citations[0].id);assert.match(attribution.answer.claims.map(c=>c.text).join(' '),/synthetic-system-rate\.pdf/);pass('semantic_source_attribution');
         stage='open-ended rephrasing';answer(await ask(b,bc,'Put the amount you gave me earlier into simpler language.','semantic_rephrase'),990,bv.versionId);pass('semantic_rephrase');
         stage='computed library records';const total=await ask(b,bc,'Add up the page counts of my uploads.','semantic_library_total');assert.equal(total.answer.status,'metadata');assert.equal(total.answer.citations.length,0);assert.match(total.answer.claims.map(c=>c.text).join(' '),/\b1\s+pages?\b/);pass('semantic_library_aggregation');
