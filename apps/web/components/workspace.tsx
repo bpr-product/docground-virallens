@@ -10,8 +10,9 @@ import type { Selection } from './source-panel';
 import { api, ApiError, messageOf } from '../lib/api';
 import type { Session, DocumentItem, Conversation, Chat, Message } from '../lib/api';
 import { useDismiss } from '../lib/use-dismiss';
-import { blockingQueryError, savedMessage, settleChatRequest } from '../lib/chat-request';
-import type { ChatAttempt, ChatPhase } from '../lib/chat-request';
+import { blockingQueryError, savedMessage, settleChatRequest,chatErrorDetails } from '../lib/chat-request';
+import { previewVersion } from '../lib/document-health';
+import type { RequestProgress,ChatAttempt, ChatPhase } from '../lib/chat-request';
 export function Workspace({ session, onSignOut }: {
     session: Session;
     onSignOut: () => Promise<void>;
@@ -21,14 +22,16 @@ export function Workspace({ session, onSignOut }: {
     const workspaceId = session.workspace.id;
     const [view, setView] = useState<'chat' | 'documents'>('chat'), [chatId, setChatId] = useState<string | null>(null), [scope, setScope] = useState<string[] | null>(null), [selection, setSelection] = useState<Selection | null>(null), [mobile, setMobile] = useState(false), [account, setAccount] = useState(false), [error, setError] = useState(''), [busy, setBusy] = useState(false), [phase, setPhase] = useState<ChatPhase>('answering'), [pending, setPending] = useState<ChatAttempt | null>(null);
     const [historyEpoch, setHistoryEpoch] = useState(0);
+    const [errorRetry,setErrorRetry]=useState(true),[errorReference,setErrorReference]=useState<string|undefined>();
     const revision = session.workspace.revision;
     const generation = useRef(0);
     const activeRequest = useRef<AbortController | null>(null);
     const activeRevision = useRef(session.workspace.revision);
     const requestBusy = useRef(false);
-    const docs = useQuery({ queryKey: ['documents', workspaceId], queryFn: ({ signal }) => api<DocumentItem[]>('/documents', { signal }), refetchInterval: query => query.state.data?.some(d => ['processing', 'queued', 'uploading', 'extracting', 'embedding', 'indexing', 'updating', 'deleting'].includes(d.status)) ? 3000 : 15000 });
+    const docs = useQuery({ queryKey: ['documents', workspaceId], queryFn: ({ signal }) => api<DocumentItem[]>('/documents', { signal }), refetchInterval: query => query.state.data?.some(d => ['processing', 'queued', 'uploading', 'extracting', 'embedding', 'indexing', 'updating', 'deleting'].includes(d.status)||d.jobStatus==='queued'||d.jobStatus==='running') ? 3000 : 15000 });
     const chats = useQuery({ queryKey: ['conversations', workspaceId, revision, historyEpoch], queryFn: ({ signal }) => api<Conversation[]>('/conversations', { signal }), refetchInterval: busy ? false : 15000 });
     const chat = useQuery({ queryKey: ['chat', workspaceId, chatId, revision, historyEpoch], queryFn: ({ signal }) => api<Chat>(`/conversations/${chatId}/messages`, { signal }), enabled: !!chatId, refetchInterval: busy ? false : 10000, refetchOnWindowFocus: !busy });
+    const progress=useQuery({queryKey:['request-progress',workspaceId,pending?.conversationId,pending?.requestId],queryFn:({signal})=>api<RequestProgress>(`/conversations/${pending!.conversationId}/requests/${pending!.requestId}`,{signal}),enabled:busy&&phase==='answering'&&!!pending?.conversationId,refetchInterval:2000,retry:false,refetchOnWindowFocus:false,gcTime:0});
     const documents = docs.data ?? [];
     const conversations = chats.data ?? [];
     async function refresh() { await Promise.all([client.invalidateQueries({ queryKey: ['documents'] }), client.invalidateQueries({ queryKey: ['conversations'] }), client.invalidateQueries({ queryKey: ['me'] }), client.invalidateQueries({ queryKey: ['chat'] })]); }
@@ -70,7 +73,7 @@ export function Workspace({ session, onSignOut }: {
         const current=(id:string)=>docs.data?.find(d=>d.id===id);
         if (selection.type==='document') {
             const d=current(selection.document.id);
-            if (!d || d.activeVersionId!==selection.document.activeVersionId || !['ready','partial'].includes(d.status)) setSelection(null);
+            if (!d || !previewVersion(d) || previewVersion(d)!==previewVersion(selection.document)) setSelection(null);
         } else {
             if (!selectedMessage || selectedMessage.answer.status==='invalidated') {setSelection(null);return;}
             const stale=selectedMessage.answer.citations.some(c=>{const d=current(c.documentId);return !d||d.activeVersionId!==c.versionId||!['ready','partial'].includes(d.status);});
@@ -94,7 +97,7 @@ export function Workspace({ session, onSignOut }: {
         activeRequest.current = controller;
         setBusy(true);
         setPhase('answering');
-        setError('');
+        setError('');setErrorRetry(true);setErrorReference(undefined);
         const current = generation.current;
         const isCurrent = () => generation.current === current;
         let attempt = retry ?? { question, requestId: crypto.randomUUID(), conversationId: chatId ?? undefined };
@@ -129,7 +132,7 @@ export function Workspace({ session, onSignOut }: {
         }
         catch (e) {
             if (isCurrent()) {
-                setError(e instanceof ApiError && e.requestId ? `${e.message} (Reference: ${e.requestId})` : messageOf(e));
+                const info=chatErrorDetails(e);setError(info.message);setErrorRetry(info.retry);setErrorReference(info.reference);
                 if (e instanceof ApiError && e.status === 404) {
                     setPending(null);
                     setChatId(null);
@@ -184,5 +187,5 @@ export function Workspace({ session, onSignOut }: {
         </div>
     </>;
 
-    return <main className="app-shell"><header className="mobile-top"><button className="icon-btn" aria-label="Open menu" onClick={() => setMobile(!mobile)}>{mobile ? <X size={22}/> : <Menu size={22}/>}</button><Brand /><button className="icon-btn" aria-label="New conversation" onClick={() => resetChat()}><Plus size={22}/></button></header>{mobile && <div className="sidebar-overlay" onClick={() => setMobile(false)}/>}<aside className={`sidebar ${mobile ? 'mobile-open' : ''}`}>{side}</aside><div className="main-content">{blockingError ? <div className="notice error top-notice" role="alert">{messageOf(blockingError)} <button className="text-link" onClick={() => void refresh()}>Retry</button></div> : null}{view === 'documents' ? <Documents loading={docs.isPending} docs={documents} session={session} refresh={refresh} onChat={ids => resetChat(ids)} onPreview={document => setSelection({ type: 'document', document })} onChange={changed}/> : chatId && !chat.data && !busy ? <section className="loading"><p>{chat.error ? messageOf(chat.error) : <><LoaderCircle className="spin" size={18}/> Loading conversation…</>}</p>{chat.error && <button className="secondary" onClick={() => void chat.refetch()}>Retry</button>}</section> : <ChatView key={chatId ?? 'new'} chat={chat.data} docs={documents} scope={scope} setScope={setScope} onAsk={q => void ask(q)} onLibrary={() => {setView('documents');setSelection(null);}} onSource={(m,citationId) => setSelection({type:'answer',messageId:m.id,citationId})} busy={busy} phase={phase} pending={pendingQuestion} error={visibleError} onRetry={() => pending && void ask(pending.question, pending)}/>}</div>{selection && (selection.type==='document'||selectedMessage) && <SourcePanel workspaceId={workspaceId} key={selection.type === 'answer' ? `${selection.messageId}:${selection.citationId??'all'}` : selection.document.id} selection={selection} message={selectedMessage} onClose={() => setSelection(null)}/>}</main>;
+    return <main className="app-shell"><header className="mobile-top"><button className="icon-btn" aria-label="Open menu" onClick={() => setMobile(!mobile)}>{mobile ? <X size={22}/> : <Menu size={22}/>}</button><Brand /><button className="icon-btn" aria-label="New conversation" onClick={() => resetChat()}><Plus size={22}/></button></header>{mobile && <div className="sidebar-overlay" onClick={() => setMobile(false)}/>}<aside className={`sidebar ${mobile ? 'mobile-open' : ''}`}>{side}</aside><div className="main-content">{blockingError ? <div className="notice error top-notice" role="alert">{messageOf(blockingError)} <button className="text-link" onClick={() => void refresh()}>Retry</button></div> : null}{view === 'documents' ? <Documents loading={docs.isPending} docs={documents} session={session} refresh={refresh} onChat={ids => resetChat(ids)} onPreview={document => setSelection({ type: 'document', document })} onChange={changed}/> : chatId && !chat.data && !busy ? <section className="loading"><p>{chat.error ? messageOf(chat.error) : <><LoaderCircle className="spin" size={18}/> Loading conversation…</>}</p>{chat.error && <button className="secondary" onClick={() => void chat.refetch()}>Retry</button>}</section> : <ChatView key={chatId ?? 'new'} chat={chat.data} docs={documents} scope={scope} setScope={setScope} onAsk={q => void ask(q)} onLibrary={() => {setView('documents');setSelection(null);}} onSource={(m,citationId) => setSelection({type:'answer',messageId:m.id,citationId})} busy={busy} phase={phase} progress={progress.isError?null:progress.data?.stage??null} pending={pendingQuestion} error={visibleError} errorRetry={errorRetry} errorReference={errorReference} onRetry={() => pending && void ask(pending.question, pending)}/>}</div>{selection && (selection.type==='document'||selectedMessage) && <SourcePanel workspaceId={workspaceId} key={selection.type === 'answer' ? `${selection.messageId}:${selection.citationId??'all'}` : selection.document.id} selection={selection} message={selectedMessage} onClose={() => setSelection(null)}/>}</main>;
 }

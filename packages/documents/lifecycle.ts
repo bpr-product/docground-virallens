@@ -6,6 +6,9 @@ import { consume } from '../database/usage.ts';
 import { policy } from '../core/policy.ts';
 import { AppError, conflict, invalid, notFound } from '../core/errors.ts';
 import { storageKey, putFile } from '../providers/storage.ts';
+import { config } from '../core/config.ts';
+import { aiModels } from '../providers/ai-models.ts';
+const activeModels=aiModels[config.AI_PROVIDER];
 export interface DocumentRow {
     id: string;
     name: string;
@@ -19,12 +22,21 @@ export interface DocumentRow {
     byteSize: string | null;
     warnings: string[];
     errorCode: string | null;
+    readablePages: number;
+    chunkCount: number;
+    indexedChunks: number;
+    canRetryIndex: boolean;
+    canPreview: boolean;
+    jobStatus: string | null;
+    retryAt: string | null;
     createdAt: string;
     updatedAt: string;
 }
-const libraryQuery = `SELECT d.id,d.name,d.status,d.active_version_id AS "activeVersionId",d.pending_version_id AS "pendingVersionId",v.id AS "versionId",v.number AS "versionNumber",v.status AS "versionStatus",v.page_count AS "pageCount",v.byte_size AS "byteSize",coalesce(v.warnings,'[]') AS warnings,v.error_code AS "errorCode",d.created_at AS "createdAt",d.updated_at AS "updatedAt" FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=coalesce(d.pending_version_id,d.active_version_id)`;
-export async function listDocuments(userId: string) { return forUser(userId, async (tx) => { const { rows } = await tx.query<DocumentRow>(`${libraryQuery} ORDER BY d.created_at DESC,d.id LIMIT $1`, [policy.maxDocuments]); return rows; }); }
-export async function getDocument(userId: string, id: string) { return forUser(userId, async (tx) => { const { rows: [doc] } = await tx.query<DocumentRow>(`${libraryQuery} WHERE d.id=$1`, [id]); if (!doc)
+const libraryQuery = `SELECT d.id,d.name,d.status,d.active_version_id AS "activeVersionId",d.pending_version_id AS "pendingVersionId",v.id AS "versionId",v.number AS "versionNumber",v.status AS "versionStatus",v.page_count AS "pageCount",v.byte_size AS "byteSize",coalesce(v.warnings,'[]') AS warnings,v.error_code AS "errorCode",coalesce(stats.pages,0)::int AS "readablePages",coalesce(stats.total,0)::int AS "chunkCount",coalesce(stats.indexed,0)::int AS "indexedChunks",(d.status='partial' AND d.pending_version_id IS NULL AND v.status='partial' AND v.embedding_model=$MODEL$ AND stats.total>0 AND (stats.missing>0 OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.warnings) w(value) WHERE w.value LIKE 'Semantic indexing is incomplete.%'))) IS TRUE AS "canRetryIndex",((d.status IN ('ready','partial') AND v.id=d.active_version_id AND v.status IN ('ready','partial')) OR (d.status IN ('processing','updating','failed') AND v.id=d.pending_version_id AND v.status IN ('queued','extracting','embedding','indexing','failed') AND latest.status IS NOT NULL)) IS TRUE AS "canPreview",latest.status AS "jobStatus",CASE WHEN latest.status='queued' AND latest.last_error IS NOT NULL THEN latest.available_at ELSE NULL END AS "retryAt",d.created_at AS "createdAt",d.updated_at AS "updatedAt" FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=coalesce(d.pending_version_id,d.active_version_id)
+    LEFT JOIN LATERAL (SELECT count(*)::int AS total,count(DISTINCT page_number)::int AS pages,count(*) FILTER (WHERE embedding IS NOT NULL AND vector_dims(embedding)=$DIM$)::int AS indexed,count(*) FILTER (WHERE embedding IS NULL)::int AS missing FROM docground.chunks c WHERE c.workspace_id=d.workspace_id AND c.version_id=v.id) stats ON true
+    LEFT JOIN LATERAL (SELECT status,last_error,available_at FROM docground.jobs j WHERE j.workspace_id=d.workspace_id AND j.version_id=v.id AND j.kind='ingest' ORDER BY j.created_at DESC,j.id DESC LIMIT 1) latest ON true`;
+export async function listDocuments(userId: string) { return forUser(userId, async (tx) => { const { rows } = await tx.query<DocumentRow>(`${libraryQuery.replace('$MODEL$','$2').replace('$DIM$','$3')} ORDER BY d.created_at DESC,d.id LIMIT $1`, [policy.maxDocuments,activeModels.embedding,activeModels.dimensions]); return rows; }); }
+export async function getDocument(userId: string, id: string) { return forUser(userId, async (tx) => { const { rows: [doc] } = await tx.query<DocumentRow>(`${libraryQuery.replace('$MODEL$','$2').replace('$DIM$','$3')} WHERE d.id=$1`, [id,activeModels.embedding,activeModels.dimensions]); if (!doc)
     throw notFound(); return doc; }); }
 export async function listVersions(userId: string, id: string) { return forUser(userId, async (tx) => { const { rowCount } = await tx.query('SELECT id FROM docground.documents WHERE id=$1 AND status<>\'deleting\'', [id]); if (!rowCount)
     throw notFound(); const { rows } = await tx.query('SELECT id,number,status,page_count AS "pageCount",warnings,created_at AS "createdAt" FROM docground.versions WHERE document_id=$1 ORDER BY number DESC', [id]); return rows; }); }
@@ -115,6 +127,8 @@ export async function uploadDocument(userId: string, file: {
         if (!doc || doc.status === 'deleting' || doc.pending_version_id !== reservation.versionId || version?.status !== 'uploading')
             return false;
         if (doc.active_version_id) {
+            // Cancel a same-version indexing repair before suspending the old source.
+            await tx.query(`UPDATE docground.jobs SET status='cancelled',lease_token=NULL,lease_until=NULL WHERE version_id=$1 AND kind='ingest' AND status IN ('queued','running')`,[doc.active_version_id]);
             await tx.query(`UPDATE docground.versions SET status='suspended' WHERE id=$1`, [doc.active_version_id]);
             await invalidateHistory(tx, workspaceId, reservation.documentId, 'replaced');
             await bumpRevision(tx, workspaceId);
@@ -128,6 +142,18 @@ export async function uploadDocument(userId: string, file: {
         throw conflict('The document changed during upload. The incomplete upload will be removed.');
     trace('upload.queued', { documentId: reservation.documentId, versionId: reservation.versionId, replacement: Boolean(replaceId) });
     return { documentId: reservation.documentId, versionId: reservation.versionId, status: 'queued' };
+}
+/** Queue only missing vectors for the current partially indexed version.
+ * Keep it searchable, preserve the file and chunk IDs, and coalesce retries. */
+export async function retryIndex(userId:string,id:string){
+    return forUser(userId,async(tx,ws)=>{
+        await lockWorkspace(tx,ws);
+        const {rows:[row]}=await tx.query<{versionId:string;missing:number;hasWarning:boolean}>(`SELECT v.id AS "versionId",(SELECT count(*)::int FROM docground.chunks c WHERE c.version_id=v.id AND c.embedding IS NULL) AS missing,EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.warnings) w(value) WHERE w.value LIKE 'Semantic indexing is incomplete.%') AS "hasWarning" FROM docground.documents d JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.id=$1 AND d.status='partial' AND d.pending_version_id IS NULL AND v.status='partial' AND v.embedding_model=$2`,[id,activeModels.embedding]);
+        if(!row||(row.missing<1&&!row.hasWarning))throw conflict('No missing AI index is available to retry. Check the document details.');
+        const {rowCount}=await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind) VALUES($1,$2,$3,'ingest') ON CONFLICT DO NOTHING`,[ws,id,row.versionId]);
+        if(rowCount)await tx.query('UPDATE docground.versions SET error_code=NULL WHERE id=$1',[row.versionId]);
+        return {status:'partial',indexing:true};
+    });
 }
 export async function retryDocument(userId: string, id: string) { return forUser(userId, async (tx, workspaceId) => { await lockWorkspace(tx, workspaceId); const { rows: [doc] } = await tx.query<{
     pending_version_id: string | null;
@@ -163,5 +189,5 @@ export async function authorizedFile(userId: string, id: string, versionId?: str
     key: string;
     size: string;
     versionId: string;
-}>(`SELECT d.name,v.storage_key AS key,v.byte_size AS size,v.id AS "versionId" FROM docground.documents d JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.id=$1 AND d.status IN ('ready','partial') AND v.status IN ('ready','partial') AND ($2::uuid IS NULL OR v.id=$2)`, [id, versionId ?? null]); if (!file)
+}>(`SELECT d.name,v.storage_key AS key,v.byte_size AS size,v.id AS "versionId" FROM docground.documents d JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.document_id=d.id WHERE d.id=$1 AND ($2::uuid IS NULL OR v.id=$2) AND ((d.status IN ('ready','partial') AND v.id=d.active_version_id AND v.status IN ('ready','partial')) OR ($2::uuid IS NOT NULL AND d.status IN ('processing','updating','failed') AND v.id=d.pending_version_id AND v.status IN ('queued','extracting','embedding','indexing','failed') AND EXISTS(SELECT 1 FROM docground.jobs j WHERE j.workspace_id=d.workspace_id AND j.version_id=v.id AND j.kind='ingest')))`, [id, versionId ?? null]); if (!file)
     throw notFound(); return file; }); }

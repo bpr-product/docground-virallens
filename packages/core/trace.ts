@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { AppError } from './errors.ts';
+import { progressFromTrace } from './request-progress.ts';
 
 type Fields = Record<string, unknown>;
 const context = new AsyncLocalStorage<Fields>();
@@ -12,6 +13,7 @@ export function traceContent(value: string): string | undefined {
     return value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 1200);
 }
 export function trace(event: string, fields: Fields = {}) {
+    progressFromTrace(event);
     if (process.env.NODE_ENV === 'test') return;
     console.info(JSON.stringify({ time: new Date().toISOString(), event, ...context.getStore(), ...fields }));
 }

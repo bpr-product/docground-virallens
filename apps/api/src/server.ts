@@ -17,7 +17,8 @@ import { uuid, createConversationSchema, askSchema } from '../../../packages/cor
 import { auth } from '../../../packages/database/auth.ts';
 import { pool, forUser } from '../../../packages/database/db.ts';
 import { initStorage, openFile } from '../../../packages/providers/storage.ts';
-import { listDocuments, getDocument, listVersions, uploadDocument, retryDocument, restoreDocument, deleteDocument, authorizedFile } from '../../../packages/documents/lifecycle.ts';
+import { listDocuments, getDocument, listVersions, uploadDocument, retryDocument, retryIndex, restoreDocument, deleteDocument, authorizedFile } from '../../../packages/documents/lifecycle.ts';
+import { requestProgress } from '../../../packages/core/request-progress.ts';
 import { listConversations, createConversation, getConversation, deleteConversation, ask, getCitation } from '../../../packages/rag/conversations.ts';
 const log = pino({ name: 'docground-api', level: config.NODE_ENV === 'test' ? 'silent' : 'info' });
 const app = express();
@@ -74,6 +75,7 @@ async function handleUpload(req: Request, res: Response, replaceId?: string) { i
 api.post('/documents', gate, fileUpload, async (req, res) => handleUpload(req, res));
 api.post('/documents/:id/versions', gate, fileUpload, async (req, res) => handleUpload(req, res, id(req.params.id)));
 api.post('/documents/:id/retry', async (req, res) => res.status(202).json(await retryDocument(user(res), id(req.params.id))));
+api.post('/documents/:id/retry-index', async (req,res)=>res.status(202).json(await retryIndex(user(res),id(req.params.id))));
 api.post('/documents/:id/restore', async (req, res) => res.json(await restoreDocument(user(res), id(req.params.id))));
 api.delete('/documents/:id', async (req, res) => res.status(202).json(await deleteDocument(user(res), id(req.params.id))));
 api.get('/documents/:id/file', async (req, res) => {
@@ -111,6 +113,7 @@ api.get('/documents/:id/file', async (req, res) => {
 api.get('/conversations', async (_req, res) => res.json(await listConversations(user(res))));
 api.post('/conversations', async (req, res) => { const body = createConversationSchema.parse(req.body); res.status(201).json(await createConversation(user(res), body.documentIds)); });
 api.get('/conversations/:id/messages', async (req, res) => res.json(await getConversation(user(res), id(req.params.id))));
+api.get('/conversations/:id/requests/:requestId',async(req,res)=>res.json(requestProgress(user(res),id(req.params.id),id(req.params.requestId))));
 api.post('/conversations/:id/messages', async (req, res) => {
     const body = askSchema.parse(req.body);
     res.locals.clientRequestId = body.requestId;
@@ -140,7 +143,8 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
         log.error({ requestId: res.locals.requestId, errorClass: err instanceof Error ? err.name : 'unknown' }, 'Unhandled request error');
     }
     trace('api.request_failed', { requestId: res.locals.requestId, clientRequestId: res.locals.clientRequestId, status: e.status, code: e.code, retryable: e.retryable });
-    if(e.code==='AI_BUSY')res.setHeader('Retry-After','5');
+    if(e.retryAfterMs)res.setHeader('Retry-After',String(Math.ceil(e.retryAfterMs/1000)));
+    else if(e.code==='AI_BUSY')res.setHeader('Retry-After','5');
     else if(['AI_CIRCUIT_OPEN','AI_RATE_LIMITED'].includes(e.code))res.setHeader('Retry-After','30');
     res.status(e.status).type('application/problem+json').json(problem(e, res.locals.requestId ?? randomUUID()));
 });

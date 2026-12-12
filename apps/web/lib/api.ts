@@ -2,12 +2,15 @@ export class ApiError extends Error {
     readonly status: number;
     readonly code: string;
     readonly requestId?: string;
-    constructor(status: number, code: string, message: string, requestId?: string) {
+    readonly retryable?: boolean;
+    readonly retryAfter?: number;
+    constructor(status: number, code: string, message: string, requestId?: string, retryable?:boolean, retryAfter?:number) {
         super(message);
         this.name = 'ApiError';
         this.status = status;
         this.code = code;
         this.requestId = requestId;
+        this.retryable=retryable;this.retryAfter=retryAfter;
     }
 }
 export async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -21,13 +24,14 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
             detail?: string;
             message?: string;
             requestId?: string;
+            retryable?:boolean;
         } = {};
         try {
             const value = await res.json();
             if (value && typeof value === 'object') data = value;
         }
         catch { }
-        throw new ApiError(res.status, data.code ?? 'REQUEST_FAILED', data.detail ?? data.message ?? `The server did not return a valid response (HTTP ${res.status}).`, data.requestId ?? res.headers.get('X-Request-ID') ?? undefined);
+        throw new ApiError(res.status, data.code ?? 'REQUEST_FAILED', data.detail ?? data.message ?? `The server did not return a valid response (HTTP ${res.status}).`, data.requestId ?? res.headers.get('X-Request-ID') ?? undefined, data.retryable, Number(res.headers.get('Retry-After'))||undefined);
     }
     if (res.status === 204)
         return undefined as T;
@@ -74,6 +78,13 @@ export type DocumentItem = {
     byteSize: string | null;
     warnings: string[];
     errorCode: string | null;
+    readablePages?: number;
+    chunkCount?: number;
+    indexedChunks?: number;
+    canRetryIndex?: boolean;
+    canPreview?: boolean;
+    jobStatus?: string | null;
+    retryAt?: string | null;
     createdAt: string;
     updatedAt: string;
 };
@@ -105,6 +116,9 @@ export type Answer = {
     explanation: string;
     citations: Citation[];
     metadataSources?: { documentId: string; versionId: string; documentName: string; field: string; value: string }[];
+    contextRole?:'auxiliary'|'discovery'|'provenance'|'subject';
+    subjectSources?:{documentId:string;versionId:string;documentName:string}[];
+    catalogSections?:{label:string;start:number;end:number}[];
 };
 export type Message = {
     id: string;
@@ -128,6 +142,16 @@ export const fileUrl = (id: string, versionId: string, page = 1) => `/api/v1/doc
 /** Friendly document error descriptions; server codes remain stable for diagnostics. */
 export function processingError(code: string | null): string {
     const messages: Record<string, string> = {
+        PDF_ENCRYPTED: 'This PDF is password protected. Remove protection if you have permission, then upload the unlocked PDF.',
+        PDF_UNREADABLE: 'The PDF could not be read. Open it on your device and export a fresh PDF before uploading again.',
+        NO_TEXT: 'No reliable text was found. Upload a text-based PDF or a clearer scan.',
+        PAGE_LIMIT: 'The PDF exceeds the page limit. Split it into smaller files and upload them.',
+        PARSER_LIMIT: 'The document is too complex to process within the extraction limit. Split or simplify the PDF.',
+        TOO_MANY_CHUNKS: 'The document contains more text than can be indexed. Split it into smaller PDFs.',
+        PARSER_TIMEOUT: 'Reading this PDF took too long. Retry once, or split the file into smaller PDFs.',
+        PARSER_UNAVAILABLE: 'PDF reading tools are temporarily unavailable. Contact the administrator.',
+        AI_PROVIDER_LIMIT: 'AI requests are restricted by the provider. Retry later; no new upload is needed.',
+        AI_PROVIDER_WINDOW: 'The shared AI request window is full. Retry when capacity becomes available.',
         AI_BUSY: 'Waiting for shared AI capacity. Processing resumes automatically.',
         AI_BUDGET_EXHAUSTED: 'Waiting for the shared AI allowance. Processing resumes automatically when available.',
         AI_CIRCUIT_OPEN: 'AI service temporarily paused. Processing resumes automatically.',
@@ -141,5 +165,5 @@ export function processingError(code: string | null): string {
         AI_INVALID_RESPONSE: 'The AI service returned an invalid result. Retry processing.',
         AI_SERVICE_UNAVAILABLE: 'The AI service is temporarily unavailable. Retry processing.',
     };
-    return code ? messages[code] ?? code.replaceAll('_', ' ').toLowerCase() : 'Processing failed';
+    return code ? messages[code] ?? 'Processing could not finish. Retry if the file is valid, or contact the administrator with the error reference.' : 'Processing failed';
 }

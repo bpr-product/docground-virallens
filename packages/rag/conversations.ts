@@ -1,3 +1,4 @@
+import { withRequestProgress,reportProgress } from '../core/request-progress.ts';
 import { forUser, lockWorkspace } from '../database/db.ts';
 import type { Tx } from '../database/db.ts';
 import { consume } from '../database/usage.ts';
@@ -69,7 +70,7 @@ async function scopeState(tx: Tx, scope: string[] | null) { const { rows } = awa
     throw conflict('A selected document is no longer available. Start a new conversation.'); return rows; }
 const inFlightAnswers = new InFlightAnswers<Message>();
 export function ask(userId: string, id: string, question: string, requestId: string): Promise<Message> {
-    return inFlightAnswers.run(JSON.stringify([userId, id, requestId]), question, async () => {
+    return inFlightAnswers.run(JSON.stringify([userId, id, requestId]), question, () => withRequestProgress(userId,id,requestId,async () => {
         // Social, metadata and explicit application-override requests never
         // consume AI admission slots. Existing request-ID recovery is checked
         // before admission, including when a different process saved the answer.
@@ -78,7 +79,7 @@ export function ask(userId: string, id: string, question: string, requestId: str
         const preflight=await forUser(userId,async(tx,ws)=>{await conversation(tx,id);return {ws,existing:await prior(tx,id,requestId,question)};});
         if(preflight.existing)return preflight.existing;
         return withChatAdmission(preflight.ws,()=>answerQuestion(userId,id,question,requestId));
-    });
+    }));
 }
 async function answerQuestion(userId: string, id: string, question: string, requestId: string): Promise<Message> {
     const receivedAt = Date.now();
@@ -224,6 +225,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         }
     }
     checkDeadline();
+    reportProgress('saving');
     const committed = await forUser(userId, async (tx, ws) => {
         const revision = await lockWorkspace(tx, ws);
         checkDeadline();
