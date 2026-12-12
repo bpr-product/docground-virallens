@@ -26,7 +26,7 @@ export function intentInput(question: string, documents: DocumentContext[], hist
         turns: history.slice(-8).map((t,i)=>({
             turn:i+1, question:t.question.slice(0,700), status:t.answer.status,
             contextRole:t.answer.contextRole??'subject',
-            sources:[...new Set([...t.answer.citations,...(t.answer.metadataSources??[])].filter(c=>documents.some(d=>d.id===c.documentId&&d.versionId===c.versionId)).map(c=>c.documentName))].slice(0,8),
+            sources:[...new Set((t.answer.subjectSources??[...t.answer.citations,...(t.answer.metadataSources??[])]).filter(c=>documents.some(d=>d.id===c.documentId&&d.versionId===c.versionId)).map(c=>c.documentName))].slice(0,8),
         })),
     };
 }
