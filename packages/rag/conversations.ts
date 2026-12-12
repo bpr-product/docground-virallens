@@ -4,20 +4,21 @@ import { consume } from '../database/usage.ts';
 import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
-import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches } from '../providers/ai.ts';
+import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches, planIntent } from '../providers/ai.ts';
 import { abstain, coverageMode, screenEvidence } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery } from './retrieval.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
-import type { HistoryTurn } from './routing.ts';
+import type { HistoryTurn, Route } from './routing.ts';
+import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage } from './intent.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
 import { InFlightAnswers } from './in-flight.ts';
 import { currentHistory } from './history.ts';
 import { withChatAdmission } from '../providers/ai-gateway.ts';
 import { checkDeadline } from '../core/ai-budget.ts';
-import { answerKeys, boundEvidence, queryEmbeddingKey, type CacheKeys } from './cache-keys.ts';
+import { answerKeys, boundEvidence, queryEmbeddingKey, unitPriceIntent, type CacheKeys } from './cache-keys.ts';
 import { readCachedAnswer, readQueryEmbedding, writeCachedAnswer, writeQueryEmbedding } from '../database/rag-cache.ts';
 import { isApplicationOverride, guardedGuidance } from './input-guards.ts';
 import { verifiedUnitPrice } from './grounded-cost.ts';
@@ -79,32 +80,47 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     const receivedAt = Date.now();
     trace('ask.received', { conversationId: id, clientRequestId: requestId, questionChars: question.length, question: traceContent(question) });
     const override=isApplicationOverride(question);
-    const route = isGreeting(question)||override ? { kind: 'guidance' as const } : routeQuestion(question);
-    trace('ask.route', { conversationId: id, kind: route.kind, field: route.kind === 'metadata' ? route.field : undefined, topic: route.kind === 'discovery' ? traceContent(route.topic) : undefined });
-    const start = await forUser(userId, async (tx, ws) => {
+    let route:Route = isGreeting(question)||override ? { kind: 'guidance' } : routeQuestion(question);
+    const snapshot = await forUser(userId, async (tx, ws) => {
         const revision = await lockWorkspace(tx, ws);
         const c = await conversation(tx, id);
         const existing = await prior(tx, id, requestId, question);
-        if (existing) return { existing, workspaceId:ws, selected:[], revision, scope: c.documentIds, effectiveScope: c.documentIds, clarify: false, history: [] as HistoryTurn[], turn:undefined as HistoryTurn|undefined, ready: 0, partialCount: 0, partialIds:[] as string[], unavailableCount: 0 };
+        if(existing)return {kind:'existing' as const,existing};
         await consume(tx, ws, 'answer', policy.answerRequestsPerHour);
         const docs = await scopeState(tx, c.documentIds);
-        // Prior source IDs are stored by the server, not supplied by the browser or model.
-        const recent = (await tx.query<{question: string; answer: Answer}>(`SELECT question,answer FROM docground.messages WHERE conversation_id=$1 ORDER BY created_at DESC,id DESC LIMIT 8`, [id])).rows.reverse();
-        const history: HistoryTurn[] = currentHistory(recent).filter(r => !isGreeting(r.question)).map(r => ({ question: r.question.slice(0, 1000), status:r.answer.status, citations:r.answer.citations.slice(0,12), answer: r.answer.claims.map(claim => claim.text).join(' ').slice(0, 1200), sources: [...r.answer.citations, ...(r.answer.metadataSources ?? [])].filter(source => docs.some(d => d.id === source.documentId)).map(({ documentId, versionId, documentName }) => ({ documentId, versionId, documentName })).filter((source,i,all) => all.findIndex(x => x.documentId === source.documentId && x.versionId === source.versionId) === i).slice(0, 20) }));
-        const documentContext = docs.map(d => ({ id: d.id, name: d.name, status: d.status, versionId: d.active_version_id }));
-        const provenance = route.kind === 'provenance' ? provenanceAnswer(currentHistory(recent).at(-1)?.answer, documentContext) : undefined;
-        const resolution = route.kind === 'content' ? contentScope(question, documentContext, history, c.documentIds) : {scope: c.documentIds, clarify: false};
-        const effectiveScope = resolution.scope;
-        const turn = route.kind==='content'&&!resolution.clarify ? contextualTurn(question,documentContext,history,effectiveScope) : undefined;
-        const selected = docs.filter(d => effectiveScope === null || effectiveScope.includes(d.id));
-        if (!resolution.clarify && (route.kind === 'content' || route.kind === 'discovery') && selected.some(d => ['ready', 'partial'].includes(d.status) && d.embedding_model !== activeModels.embedding))
-            throw new AppError(409, 'REINDEX_REQUIRED', 'A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
-        if (!resolution.clarify && (route.kind === 'content' || route.kind === 'discovery') && selected.some(d => d.active_version_id && !['ready', 'partial'].includes(d.status)))
-            throw conflict('A document in this conversation is being updated or needs attention. Wait for it to finish, or start a chat with other documents.');
-        return { existing: null, workspaceId:ws, selected, provenance, revision, scope: c.documentIds, effectiveScope, clarify: resolution.clarify, history, turn, ready: selected.filter(d => ['ready','partial'].includes(d.status)).length, partialCount: selected.filter(d => d.status === 'partial').length, partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id), unavailableCount: selected.filter(d => !['ready','partial'].includes(d.status)).length };
+        const recent = (await tx.query<{question:string;answer:Answer}>(`SELECT question,answer FROM docground.messages WHERE conversation_id=$1 ORDER BY created_at DESC,id DESC LIMIT 8`,[id])).rows.reverse();
+        const replies=currentHistory(recent);
+        const history:HistoryTurn[]=replies.filter(r=>!isGreeting(r.question)).map(r=>({
+            question:r.question.slice(0,1000),status:r.answer.status,contextRole:r.answer.contextRole,
+            citations:r.answer.citations.slice(0,12),answer:r.answer.claims.map(claim=>claim.text).join(' ').slice(0,1200),
+            sources:[...r.answer.citations,...(r.answer.metadataSources??[])].filter(s=>docs.some(d=>d.id===s.documentId)).map(({documentId,versionId,documentName})=>({documentId,versionId,documentName})).filter((s,i,all)=>all.findIndex(x=>x.documentId===s.documentId&&x.versionId===s.versionId)===i).slice(0,20),
+        }));
+        return {kind:'snapshot' as const,workspaceId:ws,revision,scope:c.documentIds,docs,replies,history};
     });
-    trace('ask.scope', { conversationId: id, revision: start.revision, selectedDocumentIds: start.scope, effectiveDocumentIds: start.effectiveScope, clarificationRequired: start.clarify, ready: start.ready, partialCount: start.partialCount, unavailableCount: start.unavailableCount, historyCount: start.history.length });
-    if (start.existing) return start.existing;
+    if(snapshot.kind==='existing')return snapshot.existing;
+    const documentContext=snapshot.docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id}));
+    // Keep exact, recognized application operations and unambiguous SKU-rate
+    // requests cheap. All other natural-language content requests are planned
+    // BEFORE retrieval, even with an empty library; this is not a RAG fallback.
+    const plan=route.kind==='content'&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies)):undefined;
+    if(plan)route=routeFromIntent(plan);
+    const reference=plannedReference(plan);
+    const resolution=route.kind==='content'?contentScope(question,documentContext,snapshot.history,snapshot.scope,reference):{scope:snapshot.scope,clarify:false};
+    const effectiveScope=resolution.scope;
+    const turn=route.kind==='content'&&!resolution.clarify?contextualTurn(question,documentContext,snapshot.history,effectiveScope,reference):undefined;
+    const selected=snapshot.docs.filter(d=>effectiveScope===null||effectiveScope.includes(d.id));
+    if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding))
+        throw new AppError(409,'REINDEX_REQUIRED','A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
+    if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>d.active_version_id&&!['ready','partial'].includes(d.status)))
+        throw conflict('A document in this conversation is being updated or needs attention. Wait for it to finish, or start a chat with other documents.');
+    const start={...snapshot,selected,effectiveScope,clarify:resolution.clarify,turn,
+        provenance:route.kind==='provenance'?provenanceAnswer(attributedReply(snapshot.replies,plan?.turn),documentContext):undefined,
+        ready:selected.filter(d=>['ready','partial'].includes(d.status)).length,
+        partialCount:selected.filter(d=>d.status==='partial').length,
+        partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id),
+        unavailableCount:selected.filter(d=>!['ready','partial'].includes(d.status)).length};
+    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan});
+    trace('ask.scope',{conversationId:id,revision:start.revision,selectedDocumentIds:start.scope,effectiveDocumentIds:start.effectiveScope,clarificationRequired:start.clarify,ready:start.ready,partialCount:start.partialCount,unavailableCount:start.unavailableCount,historyCount:start.history.length});
     let answer: Answer = abstain();
     let dependencies: string[] = [];
     let keys:CacheKeys|null=null;
@@ -113,7 +129,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     let embeddingWrite:{key:string;vector:number[]}|undefined;
     if(override)answer=guardedGuidance();
     else if (isGreeting(question)) answer = greeting();
-    else if (route.kind === 'guidance') answer = guidanceFor(question);
+    else if (route.kind === 'guidance') answer = plan?conversationReply(plan,start.replies):guidanceFor(question);
     else if (route.kind === 'provenance') {
         answer = start.provenance ?? provenanceAnswer(undefined, []);
         dependencies = [...new Set(answer.citations.map(c => c.versionId))];
@@ -127,9 +143,11 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         // Conversation context is deterministic and version-scoped; the question
         // cannot be silently replaced by a failed LLM rewrite.
         const context = contextualQuestion(question,start.turn);
-        const query = route.kind === 'discovery' ? route.topic : context.query;
+        const query = route.kind === 'discovery' ? route.topic : plannedQuery(question,context.query,plan);
+        const prompt=plannedPrompt(context.prompt,plan);
+        const plannedMode=plannedCoverage(plan,start.ready);
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
-        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,activeModels,!!start.turn):null;
+        keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,activeModels,!!start.turn||!!reference,plan?JSON.stringify([plan.mode,query]):''):null;
         const vectorKey=queryEmbeddingKey(query,start.revision,start.effectiveScope,activeModels.embedding);
         const cached=await forUser(userId,async(tx,ws)=>{
             if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
@@ -161,7 +179,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             const retrieved=await forUser(userId,async(tx,ws)=>{
                 if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
                 await conversation(tx,id);
-                return route.kind==='discovery'?retrieveDiscovery(tx,ws,start.effectiveScope,query,embedding):retrieve(tx,ws,start.effectiveScope,query,embedding,question,start.ready,context.pinnedChunkIds);
+                return route.kind==='discovery'?retrieveDiscovery(tx,ws,start.effectiveScope,query,embedding):retrieve(tx,ws,start.effectiveScope,query,embedding,question,start.ready,context.pinnedChunkIds,plannedMode);
             });
             const evidence=boundEvidence(retrieved);
             dependencies=[...new Set(retrieved.map(e=>e.versionId))];
@@ -169,13 +187,13 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             checkDeadline();
             if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:proposeDocumentMatches,verify:verifyClaims,review:reviewClaims});
             else{
-                const result=await answerFromEvidence(context.prompt,evidence,{draft:draftAnswer,verify:verifyClaims},{originalQuestion:question,previous:start.turn,resolved:!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question)&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
+                const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:plan?.mode,originalQuestion:question,previous:start.turn,resolved:!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
                 answer=result.answer;
                 // Semantic intent reuse requires independently proven unit price
                 // and one unambiguous source. Other questions use exact cache only.
                 const screened=keys?.semantic?screenEvidence(evidence):null;
                 semanticAllowed=!!screened&&screened.flagged===0&&start.ready===1&&start.partialCount===0&&start.unavailableCount===0&&verifiedUnitPrice(question,answer,screened.evidence);
-                if(coverageMode(question,start.ready)&&answer.claims.length){
+                if((coverageMode(question,start.ready)||plannedMode)&&answer.claims.length){
                     const covered=new Set(evidence.map(e=>e.documentId)).size;
                     if(covered<start.ready)answer={...answer,explanation:[answer.explanation,`Retrieved excerpts from ${covered} of ${start.ready} searchable documents; this is not an exhaustive comparison.`].filter(Boolean).join(' ')};
                 }
@@ -183,7 +201,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             }
         }
         if (!cacheHit && answer.claims.length) {
-            const broad=route.kind==='discovery'||!!coverageMode(question,start.ready)||/\b(?:all|every|any|complete|across)\b/i.test(question);
+            const broad=route.kind==='discovery'||!!coverageMode(question,start.ready)||!!plannedMode||/\b(?:all|every|any|complete|across)\b/i.test(question);
             const citedPartial=new Set(answer.citations.filter(c=>start.partialIds.includes(c.documentId)).map(c=>c.documentId)).size;
             const partial=broad?start.partialCount:citedPartial;
             const unavailable=broad?start.unavailableCount:0;
@@ -205,7 +223,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             return existing;
         if (route.kind === 'metadata') {
             const rows = await traced('metadata.read', { field: route.field }, () => libraryRecords(tx, ws, start.scope));
-            const target = ['count','list','inventory','updates'].includes(route.field) ? undefined : resolveDocument(question, rows, start.history, start.scope);
+            const target = ['count','list','inventory','updates'].includes(route.field) ? undefined : resolveDocument(question, rows, start.history, start.scope,reference);
             answer = metadataAnswer(route.field, rows, target?.id);
             // Metadata is a point-in-time record. Unlike PDF citations, it can describe a failed upload.
             // Every returned record is tied to a current, accepted version, so existing deletion and
@@ -216,6 +234,8 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             const { rowCount } = await tx.query(`SELECT v.id FROM docground.versions v JOIN docground.documents d ON d.workspace_id=v.workspace_id AND d.active_version_id=v.id WHERE v.id=ANY($1::uuid[]) AND v.status IN ('ready','partial') AND d.status IN ('ready','partial')`, [dependencies]);
             if (rowCount !== dependencies.length) throw conflict('Source information is no longer current. Please ask again.');
         }
+        if(route.kind==='provenance'||(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field)))answer={...answer,contextRole:'auxiliary'};
+        else if(route.kind==='discovery')answer={...answer,contextRole:'discovery'};
         const { rows: [m] } = await tx.query<Message>(`INSERT INTO docground.messages(workspace_id,conversation_id,request_id,question,answer,knowledge_revision) VALUES($1,$2,$3,$4,$5,$6) RETURNING ${messageFields}`, [ws, id, requestId, question, JSON.stringify(answer), revision]);
         if (!m)
             throw new Error('Missing inserted message');
