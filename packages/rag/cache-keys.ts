@@ -5,7 +5,7 @@ import { aiPolicy, estimateTokens } from '../core/ai-budget.ts';
 import { isFollowup } from './routing.ts';
 
 // Bump whenever prompt, retrieval, verification or interpretation changes.
-export const answerCacheVersion = 'grounded-v12-structured-rates-2026-12-12';
+export const answerCacheVersion = 'grounded-v13-independent-retrieval-2026-12-13';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type CacheDocument = {id:string; status:string; active_version_id:string|null; name:string; embedding_model:string|null};
 export type CacheKeys = { exact:string; semantic:string|null };

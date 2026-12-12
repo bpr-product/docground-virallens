@@ -68,6 +68,29 @@ function align(row: Row, header: Cell[], tolerance: number): (Cell | undefined)[
     return cells.some(Boolean) ? cells : undefined;
 }
 
+/** Numeric column headings occur in engineering matrices (e.g. pitches,
+ * intervals and load levels). A row label plus multiple distinct numeric
+ * headings and at least two fully aligned labeled data rows prove the layout.
+ * Transpose to one independently citable record per heading. Never infer
+ * numeric associations from detached diagram labels or unaligned fragments. */
+function metricMatrix(rows:Row[],start:number,height:number):{matrix:string[][];data:Row[];end:number}|undefined{
+    const header=rows[start]!;
+    if(header.cells.length<3||header.cells.length>12||numeric(header.cells[0]!.text)||!/\p{L}/u.test(header.cells[0]!.text)||header.cells[0]!.text.length>64)return;
+    const columns=header.cells.slice(1).map(c=>c.text);
+    if(!columns.every(numeric)||new Set(columns).size!==columns.length)return;
+    const data:Row[]=[],labels:string[]=[],values:string[][]=[];
+    for(let i=start+1;i<rows.length&&data.length<12;i++){
+        const row=rows[i]!;
+        if(row.y-rows[i-1]!.y>height*4.8)break;
+        const aligned=align(row,header.cells,height*1.5);
+        if(!aligned||aligned.some(c=>!c)||!/\p{L}/u.test(aligned[0]!.text)||numeric(aligned[0]!.text)||aligned[0]!.text.length>64||!aligned.slice(1).every(c=>numeric(c!.text)))break;
+        const label=aligned[0]!.text;
+        if(labels.includes(label)||label===header.cells[0]!.text)return;
+        labels.push(label);values.push(aligned.slice(1).map(c=>c!.text));data.push(row);
+    }
+    if(data.length<2)return;
+    return {matrix:[[header.cells[0]!.text,...labels],...columns.map((name,i)=>[name,...values.map(row=>row[i]!)])],data,end:start+data.length};
+}
 function polygon(words: Word[], page: PositionedPage): number[] {
     const left = Math.min(...words.map(w => w.x)) / page.width, top = Math.min(...words.map(w => w.y)) / page.height;
     const r = Math.max(...words.map(right)) / page.width, bottom = Math.max(...words.map(w => w.y + w.h)) / page.height;
@@ -86,6 +109,19 @@ export function blocksFromPage(page: PositionedPage, pageNumber: number, method:
     let table = 0, ambiguous = false;
     for (let i = 0; i < rows.length; i++) {
         const header = rows[i]!;
+        const metrics=method==='pdf_text'?metricMatrix(rows,i,height):undefined;
+        if(metrics){
+            const words=[...header.words,...metrics.data.flatMap(r=>r.words)];
+            const previous=rows[i-1];
+            const section=previous?.cells.length===1&&header.y-previous.y<=height*5&&previous.cells[0]!.text.length<=100?previous.cells[0]!.text:undefined;
+            for(const block of tableBlocks(metrics.matrix,pageNumber,table++,section)){
+                // A record uses the complete, original numeric matrix span.
+                blocks.push({...block,source:{...block.source,...source(words)}});
+            }
+            for(const word of words)consumed.add(word);
+            i=metrics.end;
+            continue;
+        }
         if (header.cells.length < 2 || header.cells.length > 12 || header.cells.some(c => !/\p{L}/u.test(c.text) || numeric(c.text) || c.text.length > 64 || c.text.split(/\s+/).length > 8)) continue;
         // Native PDFs can right-align a numeric value far from its heading,
         // or vertically center one cell against a multi-line neighbouring cell.

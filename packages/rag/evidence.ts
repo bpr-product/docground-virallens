@@ -98,7 +98,7 @@ export function selectEvidence(rows: Omit<Evidence, 'id'>[], budget: number): Ev
     seen.add(key);
     result.push({ ...row, id: `E${result.length + 1}` });
 } return result; }
-export function lexicalQuery(question: string) { const stop = new Set(['what', 'which', 'the', 'is', 'are', 'a', 'an', 'in', 'on', 'of', 'to', 'and', 'or', 'for', 'my', 'me', 'how', 'does', 'do', 'can', 'i', 'it', 'with']); const words = [...new Set((question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => !stop.has(w)))]; return words.slice(0, 24).join(' OR '); }
+export function lexicalQuery(question: string) { const stop = new Set(['what', 'which', 'the', 'is', 'are', 'a', 'an', 'in', 'on', 'of', 'to', 'and', 'or', 'for', 'my', 'me', 'how', 'does', 'do', 'can', 'i', 'it', 'with', 'would', 'could', 'will', 'please', 'give', 'tell', 'entire', 'happen', 'happens']); const words = [...new Set((question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => !stop.has(w)))]; const related=/\b(?:measurements?|dimensions?)\b/i.test(question)?['length','width','height','area','perimeter','volume','total','dimensions']:[]; return [...new Set([...words,...related])].slice(0, 24).join(' OR '); }
 
 /** Protect high-ranking direct hits from being displaced by neighbor expansion. */
 export function prioritizeHits<T extends { id: string; versionId: string; ordinal: number }>(ranked: T[], neighbors: T[], seedCount = 8): T[] {
@@ -118,8 +118,24 @@ export function prioritizeHits<T extends { id: string; versionId: string; ordina
 
 /** Exact compound identifiers must stay intact (RF-240 is not RF-2400 or RF-210). */
 export function identifierPatterns(question: string): string[] {
-    const values = [...new Set(question.match(/[a-z0-9]+(?:[-_/][a-z0-9]+)+/gi) ?? [])];
-    return values.filter(v => /[a-z]/i.test(v) && /[0-9]/.test(v)).slice(0, 8).map(v => `\\m${v}\\M`);
+    const normalized=question.normalize('NFKC').replace(/[\u2010\u2011\u2012\u2013\u2014\u2212]/gu,'-')
+        .replace(/\b([a-z]+(?:[-_/][a-z]+)+)\s+(\d{1,12})\b/gi,'$1-$2');
+    const values = [...new Set(normalized.match(/[a-z0-9]+(?:[-_/][a-z0-9]+)+/gi) ?? [])];
+    return values.filter(v => /[a-z]/i.test(v) && /[0-9]/.test(v)).slice(0, 8).map(v => '\\m'+v.replace(/-/g,'[-‐‑‒–—−]')+'\\M');
+}
+/** Topic-wide coverage differs from a request for every document. */
+export function libraryWideQuestion(question:string):boolean{
+    return /\b(?:compare|comparison|versus|vs\.?|differences? between|across|both|each|every)\b/i.test(question)||
+        /\b(?:all|entire|complete|whole)\s+(?:(?:the|my|uploaded|selected)\s+)*(?:documents?|pdfs?|files?|reports?|library|workspace)\b/i.test(question)||
+        /\b(?:summari[sz]e|summary|overview)\b.{0,60}\b(?:my|the|these|those|uploaded|selected)\s+(?:documents|pdfs|files|reports)\b/i.test(question);
+}
+export function evidenceFirstQuestion(question:string):boolean{
+    // Catalog and provenance stay with their existing routers. Only explicit
+    // independent content operations can skip speculative intent planning.
+    if(/\b(?:upload(?:ed|s)?|files?|pdfs?|documents?|reports?|library|workspace|previous|last|earlier|your answer|source|citation|compare|versus|vs|(?:and|or)\s+(?:what|which|when|why|how|show|give|list)|this|that|those|these|its|their|them)\b/i.test(question))return false;
+    const operation=/^(?:what|which|when|why|how|give me|show me|tell me|explain|list)\b/i.test(question.trim());
+    return operation&&(identifierPatterns(question).length>0||
+        /\b(?:measurements?|dimensions?|technical specifications?|requirements?|procedures?|parameters?)\b/i.test(question));
 }
 export function prioritizeExact<T extends { id: string }>(exact: T[], ranked: T[]): T[] {
     const ids = new Set<string>();

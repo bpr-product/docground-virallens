@@ -44,3 +44,12 @@ export function structuredRateAnswer(question:string,target:RateTarget,rows:Evid
     const note=target.previous?'Material subtotal calculated from the cited listed unit rate.':'Directly read from the cited rate in the current uploaded document.';
     return {...answer,explanation:note+(target.document.status==='partial'?' Semantic indexing is incomplete, but this exact source-based operation does not require vectors.':'')};
 }
+
+/** All exact hits must resolve to one current file; ambiguity stays in RAG. */
+export function uniquelyLocatedRateDocument(docs:RateDocument[],rows:Evidence[]):RateDocument|undefined {
+    const ids=new Set(rows.map(r=>r.documentId));
+    if(ids.size!==1)return;
+    const doc=docs.find(d=>d.id===rows[0]?.documentId&&d.versionId===rows[0]?.versionId);
+    if(!doc||!completeExtractedText(doc)||rows.some(r=>r.versionId!==doc.versionId))return;
+    return doc;
+}

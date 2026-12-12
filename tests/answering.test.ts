@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { answerFromEvidence, greeting, isGreeting, isOverviewQuestion, isSingleFactQuestion } from '../packages/rag/answering.ts';
-import { prioritizeHits, selectEvidence, identifierPatterns, prioritizeExact, needsQuestionContext, screenEvidence } from '../packages/rag/evidence.ts';
+import { prioritizeHits, selectEvidence, identifierPatterns, prioritizeExact, needsQuestionContext, screenEvidence,evidenceFirstQuestion,libraryWideQuestion,lexicalQuery } from '../packages/rag/evidence.ts';
 import type { AnswerDraft } from '../packages/core/contracts.ts';
 import type { Evidence } from '../packages/rag/evidence.ts';
 
@@ -91,7 +91,7 @@ test('strong direct hits precede adjacent chunks under a limited evidence budget
 
 
 test('compound SKU matching preserves the complete identifier and prioritizes exact rows', () => {
-    assert.deepEqual(identifierPatterns('Cost of ten RF-240 sheets before GST?'), ['\\mRF-240\\M']);
+    assert.deepEqual(identifierPatterns('Cost of ten RF-240 sheets before GST?'), ['\\mRF[-‐‑‒–—−]240\\M']);
     assert.deepEqual(identifierPatterns('What is the architecture?'), []);
     const exact = { id: 'rf240' }, wrong = { id: 'rf210' };
     assert.deepEqual(prioritizeExact([exact], [wrong, exact]).map(x => x.id), ['rf240', 'rf210']);
@@ -231,4 +231,18 @@ test('cited calculation survives empty batch response without weakening quote or
     assert.equal(result.answer.status, 'answered');
     assert.match(result.answer.claims[1]!.text, /500 INR/);
     assert.equal(result.answer.citations.length, 2);
+});
+
+
+test('evidence-first search normalizes compound identifiers and keeps catalog and dependent requests in their own routes',()=>{
+    assert.deepEqual(identifierPatterns('What happens in MC-CASE 08?'),['\\mMC[-‐‑‒–—−]CASE[-‐‑‒–—−]08\\M']);
+    assert.deepEqual(identifierPatterns('Part RF‑240'),['\\mRF[-‐‑‒–—−]240\\M']);
+    assert.ok(evidenceFirstQuestion('What happens in MC-CASE 08?'));
+    assert.ok(evidenceFirstQuestion('Give me the entire roof measurements'));
+    assert.equal(evidenceFirstQuestion('When did I upload the RF-240 report?'),false);
+    assert.equal(evidenceFirstQuestion('What are the measurements of that product?'),false);
+    assert.equal(evidenceFirstQuestion('What source supports RF-240?'),false);
+    assert.equal(libraryWideQuestion('Give me the entire roof measurements'),false);
+    assert.equal(libraryWideQuestion('Summarize all uploaded documents'),true);
+    assert.match(lexicalQuery('Give me the entire roof measurements'),/area/);
 });

@@ -16,7 +16,7 @@ export function greeting(): Answer {
 }
 /** Broad requests can be answered with the supported subset, not invented coverage. */
 export function isOverviewQuestion(question: string): boolean {
-    return /\b(?:summari[sz]e|summary|overview|archi?tecture|architectural|explain|describe|key points|main points|what .{0,100} about)\b/i.test(question);
+    return /\b(?:summari[sz]e|summary|overview|archi?tecture|architectural|explain|describe|key points|main points|what .{0,100} about)\b/i.test(question)||/\b(?:entire|full|complete|all)\b.{0,60}\b(?:measurements?|dimensions?|specifications?|parameters?)\b/i.test(question);
 }
 /** Only short, direct single-fact requests qualify for the flat repair schema.
  * Multi-source comparisons, summaries and calculations keep their full schema. */

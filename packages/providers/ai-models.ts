@@ -8,3 +8,9 @@ export type AiProvider = keyof typeof aiModels;
 /** Independent generation transport; embedding identity is unchanged. */
 export const groqGenerationModel = 'openai/gpt-oss-20b';
 export type CallProvider = AiProvider | 'groq';
+
+/** Resolve generation and embedding identities independently. An embedding
+ * model is a vector space, not merely a transport; never silently mix them. */
+export function selectedModels(primary:AiProvider,embedding:AiProvider=primary){
+    return {embedding:aiModels[embedding].embedding,dimensions:aiModels[embedding].dimensions,generation:aiModels[primary].generation};
+}

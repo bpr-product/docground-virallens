@@ -172,6 +172,58 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
                 });
             }
         });
+        await t.test('all-documents chat locates a unique native part rate and keeps other vector spaces text-searchable',async()=>{
+            const {ask,createConversation,deleteConversation}=await import('../../packages/rag/conversations.ts');
+            const {retrieve,retrieveStructuredRateEvidence}=await import('../../packages/rag/retrieval.ts');
+            const {retryIndex,getDocument}=await import('../../packages/documents/lifecycle.ts');
+            const {semanticWarning}=await import('../../packages/documents/health.ts');
+            const {activeModels}=await import('../../packages/providers/ai.ts');
+            const partDoc=randomUUID(),partVersion=randomUUID(),partChunk=randomUUID();
+            await forUser(users[0]!,async(tx,ws)=>{
+                await lockWorkspace(tx,ws);
+                await tx.query("INSERT INTO docground.documents(id,workspace_id,name,status) VALUES($1,$2,'Parts.pdf','partial')",[partDoc,ws]);
+                await tx.query("INSERT INTO docground.versions(id,workspace_id,document_id,number,storage_key,checksum,byte_size,page_count,embedding_model,status,warnings) VALUES($1,$2,$3,1,$1::uuid::text,'synthetic',1,1,$4,'partial',$5)",[partVersion,ws,partDoc,activeModels.embedding,JSON.stringify([semanticWarning])]);
+                await tx.query("UPDATE docground.documents SET active_version_id=$2 WHERE id=$1",[partDoc,partVersion]);
+                await tx.query("INSERT INTO docground.chunks(id,workspace_id,version_id,ordinal,page_number,kind,content,source) VALUES($1,$2,$3,0,1,'table',$4,jsonb_build_object('method','pdf_text'))",[partChunk,ws,partVersion,'Part code: TX-840\nDescription: Motor relay\nUnit: Piece\nUnit rate (INR): 3,150']);
+                await bumpRevision(tx,ws);
+            });
+            const all=await createConversation(users[0]!,null);
+            const before=Number((await meter('cloudflare'))?.calls??0);
+            try{
+                const rate=await ask(users[0]!,all.id,'What is the unit rate of tx-840?',randomUUID());
+                assert.equal(rate.answer.status,'answered');
+                assert.match(rate.answer.claims[0]!.text,/3,150 INR per piece/);
+                assert.equal(rate.answer.citations[0]?.chunkId,partChunk);
+                const follow=await ask(users[0]!,all.id,'How much would 5 pieces of that product cost?',randomUUID());
+                assert.equal(follow.answer.status,'answered');
+                assert.match(follow.answer.claims[0]!.text,/15,750 INR/);
+                assert.equal(Number((await meter('cloudflare'))?.calls??0),before);
+                await forUser(users[1]!,async(tx,ws)=>assert.deepEqual(await retrieveStructuredRateEvidence(tx,ws,null,null,'TX-840'),[]));
+                await forUser(users[0]!,async(tx,ws)=>{
+                    await lockWorkspace(tx,ws);
+                    await tx.query("UPDATE docground.versions SET embedding_model='old-space',status='ready',warnings='[]' WHERE id=$1",[partVersion]);
+                    await tx.query("UPDATE docground.documents SET status='ready' WHERE id=$1",[partDoc]);
+                    await tx.query('UPDATE docground.chunks SET embedding=$2::vector WHERE id=$1',[partChunk,'['+Array.from({length:activeModels.dimensions},(_,i)=>i===0?1:0).join(',')+']']);
+                    await bumpRevision(tx,ws);
+                    assert.ok((await retrieve(tx,ws,[partDoc],'TX-840 rate',null)).some(e=>e.chunkId===partChunk));
+                });
+                const old=await getDocument(users[0]!,partDoc);
+                assert.equal(old.status,'partial');assert.equal(old.indexedChunks,0);assert.equal(old.canRetryIndex,true);
+                await retryIndex(users[0]!,partDoc);
+                await forUser(users[0]!,async(tx)=>{
+                    const result=await tx.query('SELECT embedding_model,status FROM docground.versions WHERE id=$1',[partVersion]);
+                    assert.equal(result.rows[0]?.embedding_model,activeModels.embedding);assert.equal(result.rows[0]?.status,'partial');
+                    assert.equal((await tx.query('SELECT embedding IS NULL AS missing FROM docground.chunks WHERE id=$1',[partChunk])).rows[0]?.missing,true);
+                    assert.equal((await tx.query("SELECT id FROM docground.jobs WHERE version_id=$1 AND status='queued'",[partVersion])).rowCount,1);
+                });
+            }finally{
+                await deleteConversation(users[0]!,all.id);
+                await forUser(users[0]!,async(tx)=>{
+                    await tx.query('DELETE FROM docground.jobs WHERE document_id=$1',[partDoc]);
+                    await tx.query('DELETE FROM docground.documents WHERE id=$1',[partDoc]);
+                });
+            }
+        });
         await t.test('repair queues one current version, preserves original access and fills only missing embeddings',async()=>{
             const {retryIndex,getDocument,authorizedFile}=await import('../../packages/documents/lifecycle.ts');
             const {repairPartialIndex,claimJob}=await import('../../packages/documents/jobs.ts');

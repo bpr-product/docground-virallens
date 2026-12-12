@@ -111,6 +111,7 @@ export function chatErrorDetails(error:unknown):{message:string;retry:boolean;re
     if(!(error instanceof ApiError))return {message:'The connection was interrupted. Retry will check whether your answer was saved.',retry:true};
     const code=error.code;
     const messages:Record<string,string>={
+        USAGE_LIMIT:'Your hourly workspace question limit has been reached. Your files and saved answers are unchanged. Try again when the allowance resets.',
         AI_BUSY:'Several questions are being answered right now. Try again shortly.',
         AI_PROVIDER_LIMIT:'The AI provider is restricting requests. Your PDFs are still available. Try again later or open your library.',
         AI_QUOTA_EXHAUSTED:'The AI usage allowance is currently exhausted. Your PDFs and saved answers are still available.',
@@ -124,5 +125,5 @@ export function chatErrorDetails(error:unknown):{message:string;retry:boolean;re
         AI_DEADLINE:'The answer took too long to complete. Try a more specific question.',
         AI_INVALID_RESPONSE:'I could not validate the response. Retry your question, or edit it if you want to be more specific. Your files have not changed.',
     };
-    return {message:messages[code]??error.message,capacity:['AI_BUSY','AI_PROVIDER_LIMIT','AI_QUOTA_EXHAUSTED','AI_BUDGET_EXHAUSTED','AI_RATE_LIMITED','AI_PROVIDER_WINDOW','AI_CIRCUIT_OPEN'].includes(code),retry:error.retryable!==false&&!['AI_INPUT_BUDGET','AI_PROVIDER_INPUT_LIMIT','AI_REQUEST_BUDGET','AI_AUTHORIZATION_FAILED','AI_MODEL_UNAVAILABLE','AUTH_REQUIRED','INVALID_INPUT'].includes(code),reference:error.requestId};
+    return {message:messages[code]??error.message,capacity:['USAGE_LIMIT','AI_BUSY','AI_PROVIDER_LIMIT','AI_QUOTA_EXHAUSTED','AI_BUDGET_EXHAUSTED','AI_RATE_LIMITED','AI_PROVIDER_WINDOW','AI_CIRCUIT_OPEN'].includes(code),retry:error.retryable!==false&&!['AI_INPUT_BUDGET','AI_PROVIDER_INPUT_LIMIT','AI_REQUEST_BUDGET','AI_AUTHORIZATION_FAILED','AI_MODEL_UNAVAILABLE','AUTH_REQUIRED','INVALID_INPUT'].includes(code),reference:error.requestId};
 }

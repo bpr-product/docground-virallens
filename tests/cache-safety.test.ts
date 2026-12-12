@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {answerKeys,queryEmbeddingKey,unitPriceIntent,copyCachedAnswer,reusableAnswer,validVector,boundEvidence} from '../packages/rag/cache-keys.ts';
 import {answerFromEvidence,deduplicateClaims} from '../packages/rag/answering.ts';
 import {groundedDirectPrice,groundedUnitCost,verifiedUnitPrice,quantityQuestion} from '../packages/rag/grounded-cost.ts';
-import {structuredRateTarget,structuredRateAnswer} from '../packages/rag/structured-rates.ts';
+import {structuredRateTarget,structuredRateAnswer,uniquelyLocatedRateDocument} from '../packages/rag/structured-rates.ts';
 import {semanticWarning} from '../packages/documents/health.ts';
 import {validateDraft,screenEvidence,type Evidence} from '../packages/rag/evidence.ts';
 import {isApplicationOverride,unsupportedCorpusAbsence} from '../packages/rag/input-guards.ts';
@@ -115,4 +115,23 @@ test('structured source rows support current rates and conversational quantities
     assert.equal(structuredRateAnswer(question,target,[{...source,extractionMethod:'ocr'}]),undefined);
     assert.equal(structuredRateAnswer(followup,next,[{...source,chunkId:'different'}]),undefined);
     for(const q of ['What would 5 pieces of that product cost with tax?','What would 5 pieces of that product cost after discount?','What would 5 pieces and 3 units cost?','How much would 5 pieces of another product cost?'])assert.equal(quantityQuestion(q),null,q);
+});
+
+
+test('parts catalogs and scoped exact-rate retrieval support units and reject competing files',()=>{
+    const e:Evidence={...row,documentName:'parts.pdf',content:'Part code: TX-840\nDescription: Motor relay\nUnit: Piece\nUnit rate (INR): 3,150'};
+    const doc={id:e.documentId,name:e.documentName,versionId:e.versionId,status:'partial',warnings:[semanticWarning]};
+    const other={...doc,id:'other',name:'unrelated.pdf',versionId:'other-v1'};
+    assert.equal(uniquelyLocatedRateDocument([doc,other],[e])?.id,doc.id);
+    assert.equal(uniquelyLocatedRateDocument([doc,other],[e,{...e,documentId:'other',versionId:'other-v1'}]),undefined);
+    const q='What is the unit rate of tx-840?';
+    const target=structuredRateTarget(q,[doc],[])!;
+    const price=structuredRateAnswer(q,target,[e])!;
+    assert.match(price.claims[0]!.text,/3,150 INR per piece/);
+    const previous:HistoryTurn={question:q,answer:'The unit rate for part code TX‑840 is 3,150 INR.',status:'answered',sources:[{documentId:doc.id,documentName:doc.name,versionId:doc.versionId}],citations:price.citations};
+    const follow='How much would 5 pieces of that product cost?';
+    const next=structuredRateTarget(follow,[doc,other],[previous])!;
+    assert.match(structuredRateAnswer(follow,next,[e])!.claims[0]!.text,/15,750 INR/);
+    assert.equal(groundedUnitCost(follow,{...previous,answer:'The unit rate for TX-840 is 3,150 INR per box.'},[e]),null);
+    assert.equal(groundedUnitCost(follow,previous,[{...e,chunkId:'unrelated'}]),null);
 });

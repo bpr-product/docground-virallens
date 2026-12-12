@@ -10,7 +10,6 @@ import { buildChunks } from './content.ts';
 import { activeModels, embedTexts } from '../providers/ai.ts';
 import { withIngestionAdmission } from '../providers/ai-gateway.ts';
 import { isWorkerAdmissionError } from '../core/ai-budget.ts';
-import { groqBackupEnabled } from '../core/config.ts';
 import { embeddingUnavailable } from '../providers/availability.ts';
 import { indexWarnings,searchableStatus } from './health.ts';
 export interface Job {
@@ -58,7 +57,7 @@ async function fillMissingEmbeddings(job:Job,signal:AbortSignal,ensure:(tx:Tx)=>
         batchNumber++;
         let vectors:number[][];
         try{vectors=await traced('ingest.embedding_batch', { batch: batchNumber, count: rows.length, model: activeModels.embedding, inputCharacters: rows.reduce((n,r) => n + r.content.length, 0) }, () => withIngestionAdmission(job.workspace_id,signal,()=>embed(rows.map(r => r.content), signal)));}
-        catch(error){signal.throwIfAborted();if(!allowTextOnly||!groqBackupEnabled||!embeddingUnavailable(error))throw error;textOnly=true;trace('ingest.text_search_available',{code:error instanceof AppError?error.code:'UNKNOWN'});break;}
+        catch(error){signal.throwIfAborted();if(!allowTextOnly||!embeddingUnavailable(error))throw error;textOnly=true;trace('ingest.text_search_available',{code:error instanceof AppError?error.code:'UNKNOWN'});break;}
         signal.throwIfAborted();
         await scoped(job, async (tx) => { await ensure(tx); const data = rows.map((row, i) => ({ id: row.id, embedding: `[${vectors[i]!.join(',')}]` })); await tx.query(`UPDATE docground.chunks c SET embedding=x.embedding::vector FROM jsonb_to_recordset($1::jsonb) AS x(id uuid,embedding text) WHERE c.id=x.id AND c.version_id=$2 AND c.embedding IS NULL`, [JSON.stringify(data), job.version_id]); });
         trace('ingest.embeddings_persisted', { batch: batchNumber, count: vectors.length, dimensions: vectors[0]?.length });
@@ -127,7 +126,12 @@ async function ingest(job: Job, signal: AbortSignal) {
         missing: string;
     }>(`SELECT count(*)::text AS total,count(*) FILTER (WHERE embedding IS NULL)::text AS missing FROM docground.chunks WHERE version_id=$1`, [job.version_id]); if (!check || Number(check.total) === 0 || (Number(check.missing) !== 0&&!textOnly))
         throw new Error('Incomplete index'); const warnings=indexWarnings(v.warnings,Number(check.missing));const status=searchableStatus(warnings); if (v.active_version_id)
-        await tx.query(`UPDATE docground.versions SET status='superseded' WHERE id=$1`, [v.active_version_id]); await tx.query(`UPDATE docground.versions SET status=$2,error_code=NULL,warnings=$3 WHERE id=$1`, [job.version_id, status,JSON.stringify(warnings)]); await tx.query(`UPDATE docground.documents SET active_version_id=$2,pending_version_id=NULL,status=$3,updated_at=now() WHERE id=$1`, [job.document_id, job.version_id, status]); await bumpRevision(tx, job.workspace_id); await complete(tx, job); return { status, total: Number(check.total), missing: Number(check.missing), warnings }; });
+        await tx.query(`UPDATE docground.versions SET status='superseded' WHERE id=$1`, [v.active_version_id]); await tx.query(`UPDATE docground.versions SET status=$2,error_code=NULL,warnings=$3 WHERE id=$1`, [job.version_id, status,JSON.stringify(warnings)]); await tx.query(`UPDATE docground.documents SET active_version_id=$2,pending_version_id=NULL,status=$3,updated_at=now() WHERE id=$1`, [job.document_id, job.version_id, status]); await bumpRevision(tx, job.workspace_id); await complete(tx, job);
+        if(Number(check.missing)>0){
+            await tx.query(`INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,available_at,last_error) VALUES($1,$2,$3,'ingest',now()+interval '5 minutes','AI_CIRCUIT_OPEN') ON CONFLICT DO NOTHING`,[job.workspace_id,job.document_id,job.version_id]);
+            trace('ingest.repair_queued',{missing:Number(check.missing)});
+        }
+        return { status, total: Number(check.total), missing: Number(check.missing), warnings }; });
     trace('ingest.completed', final);
 }
 async function expireUpload(job: Job) {

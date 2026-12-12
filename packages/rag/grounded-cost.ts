@@ -23,8 +23,8 @@ function rates(source:Evidence):Rate[] {
     if(source.kind==='table') {
         const content=source.content;
         const field=(labels:string)=>content.match(new RegExp(`^(?:${labels}):\\s*([^\\r\\n]+)$`,'im'))?.[1]?.trim();
-        const item=field('SKU|Item code|Product code|Item ID|Product ID|Product|Material|Item');
-        const unit=field('Unit|UOM|Unit of measure');
+        const item=field('SKU|Item code|Product code|Part code|Part number|Item number|Catalog number|Item ID|Product ID|Product|Material|Item');
+        const unit=field('Unit|UOM|Unit of measure|Pricing unit|Sales unit');
         const rate=content.match(new RegExp(`^(?:Unit price|Unit cost|Unit rate|Price per unit)\\s*\\((${currency})\\):\\s*(${number})\\s*$`,'im'));
         if(!item||!unit||!rate||content.length>1200||!/^[-\p{L}\p{N} _/]{1,80}$/u.test(item)||!/^[-\p{L}\p{N} /]{1,35}$/u.test(unit))return [];
         return [{item,amount:rate[2]!,currency:currencyName(rate[1]!),unit:unitName(unit),quote:content}];
@@ -38,13 +38,17 @@ function rates(source:Evidence):Rate[] {
     return result;
 }
 
-function moneyMatches(text:string,rate:Rate):boolean {
+function moneyMatches(text:string,rate:Rate,explicitUnitQuestion=false):boolean {
     const prior=displayIdentifier(text);
     if(/\b(?:not|never|incorrect|instead|no longer)\b/i.test(prior))return false;
     const money=new RegExp(`(?:(${currency})\\s*(${number})|(${number})\\s*(${currency}))`,'giu');
     const amounts=[...prior.matchAll(money)];
     if(amounts.length!==1||numeric(amounts[0]![2]??amounts[0]![3]!)!==numeric(rate.amount)||currencyName(amounts[0]![1]??amounts[0]![4]!)!==rate.currency)return false;
-    return contains(prior,rate.item)&&(new RegExp(`\\bper\\s+${escape(rate.unit)}s?\\b`,'i').test(prior)||new RegExp(`/\\s*${escape(rate.unit)}s?\\b`,'i').test(prior));
+    const correctUnit=new RegExp(`\\bper\\s+${escape(rate.unit)}s?\\b`,'i').test(prior)||new RegExp(`/\\s*${escape(rate.unit)}s?\\b`,'i').test(prior);
+    // A previous verified answer may omit the UOM. Its cited source row
+    // must still prove the rate and the requested unit independently.
+    const explicitlyWrongUnit=/\bper\s+(?!unit\b)[\p{L}]+|\/\s*[\p{L}]+/iu.test(prior)&&!correctUnit;
+    return contains(prior,rate.item)&&(correctUnit||(explicitUnitQuestion&&!explicitlyWrongUnit&&/\bunit (?:price|rate|cost)\b/i.test(prior)&&!/\b(?:total|subtotal|discount|including|tax)\b/i.test(prior)));
 }
 function explicitRates(item:string,evidence:Evidence[]){return evidence.flatMap(e=>rates(e).filter(r=>r.item.toLowerCase()===item.toLowerCase()).map(rate=>({rate,e})));}
 function equivalent(a:Rate,b:Rate){return numeric(a.amount)===numeric(b.amount)&&a.currency===b.currency&&a.unit===b.unit;}
@@ -54,7 +58,7 @@ export function listedUnitPriceIntent(question:string):string|null {
     const q=question.trim().replace(/\s+([?!.])$/,'$1').replace(/\s+/g,' ');
     const ordinary=unitPriceIntent(q);
     if(ordinary)return ordinary;
-    const item=/^(?:what is|what['’]s) (?:the )?(?:current|listed) unit (?:price|cost|rate) (?:of|for) (?:product |item |part )?([A-Za-z0-9][A-Za-z0-9_-]{1,39})\??$/i.exec(q)?.[1];
+    const item=/^(?:what is|what['’]s) (?:the )?(?:(?:current|listed|standard) )?unit (?:price|cost|rate) (?:of|for) (?:(?:product|item|part)(?: code| number)? )?([A-Za-z0-9][A-Za-z0-9_-]{1,39})\??$/i.exec(q)?.[1];
     return item&&/[a-z]/i.test(item)&&/\d/.test(item)?item:null;
 }
 /** A small fast path for a plain unit-price request in one fully searchable
@@ -114,7 +118,7 @@ export function groundedUnitCost(question:string,previous:HistoryTurn|undefined,
     const allRates=matching.flatMap(e=>rates(e).map(rate=>({rate,e})));
     const eligible=allRates.filter(({rate,e})=>{
         if(!previous.citations!.some(c=>c.chunkId===e.chunkId&&c.documentId===e.documentId&&c.versionId===e.versionId&&normalize(e.content).includes(normalize(c.quote))))return false;
-        const unitPrice=/\b(?:price|cost|rate)\b/i.test(previous.question)&&contains(displayIdentifier(previous.question),rate.item)&&moneyMatches(previous.answer,rate);
+        const unitPrice=/\b(?:price|cost|rate)\b/i.test(previous.question)&&contains(displayIdentifier(previous.question),rate.item)&&moneyMatches(previous.answer,rate,/\bunit (?:price|rate|cost)\b/i.test(previous.question));
         return unitPrice||priorCalculationMatches(previous,rate);
     });
     if(!eligible.length)return null;

@@ -6,11 +6,12 @@ import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
 import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches, planIntent } from '../providers/ai.ts';
-import { abstain, coverageMode, screenEvidence } from './evidence.ts';
+import { abstain, coverageMode, screenEvidence, evidenceFirstQuestion,libraryWideQuestion } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence } from './retrieval.ts';
-import { structuredRateTarget,structuredRateAnswer } from './structured-rates.ts';
+import { structuredRateTarget,structuredRateAnswer,uniquelyLocatedRateDocument } from './structured-rates.ts';
+import { answerCoverageNotes } from './coverage.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, documentSummaryScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
 import type { HistoryTurn, Route } from './routing.ts';
 import { intentInput, routeFromIntent, plannedReference, attributedReply, conversationReply, plannedQuery, plannedPrompt, plannedCoverage, initialRoute, referenceHistory } from './intent.ts';
@@ -27,7 +28,7 @@ import { activeGenerationIdentity } from '../providers/ai.ts';
 import { answerKeys, boundEvidence, queryEmbeddingKey, unitPriceIntent, type CacheKeys } from './cache-keys.ts';
 import { readCachedAnswer, readQueryEmbedding, writeCachedAnswer, writeQueryEmbedding } from '../database/rag-cache.ts';
 import { isApplicationOverride, guardedGuidance } from './input-guards.ts';
-import { verifiedUnitPrice } from './grounded-cost.ts';
+import { verifiedUnitPrice,listedUnitPriceIntent } from './grounded-cost.ts';
 export type Conversation = {
     id: string;
     title: string;
@@ -68,7 +69,8 @@ async function scopeState(tx: Tx, scope: string[] | null) { const { rows } = awa
     active_version_id: string | null;
     embedding_model: string | null;
     warnings: string[] | null;
-}>(`SELECT d.id,d.name,d.status,d.active_version_id,v.embedding_model,v.warnings FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.status<>'deleting' AND ($1::uuid[] IS NULL OR d.id=ANY($1))`, [scope]); if (scope && rows.length !== scope.length)
+    has_vectors: boolean;
+}>(`SELECT d.id,d.name,d.status,d.active_version_id,v.embedding_model,v.warnings,EXISTS(SELECT 1 FROM docground.chunks c WHERE c.workspace_id=d.workspace_id AND c.version_id=v.id AND v.embedding_model=$2 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$3) AS has_vectors FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.status<>'deleting' AND ($1::uuid[] IS NULL OR d.id=ANY($1))`, [scope,activeModels.embedding,activeModels.dimensions]); if (scope && rows.length !== scope.length)
     throw conflict('A selected document is no longer available. Start a new conversation.'); return rows; }
 const inFlightAnswers = new InFlightAnswers<Message>();
 export function ask(userId: string, id: string, question: string, requestId: string): Promise<Message> {
@@ -104,10 +106,17 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         }));
         let structured:{answer:Answer;documentId:string;versionId:string}|undefined;
         if(route.kind==='content'){
-            const target=structuredRateTarget(question,docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id,warnings:d.warnings})),history);
-            if(target?.document.versionId){
-                const rows=await retrieveStructuredRateEvidence(tx,ws,target.document.id,target.document.versionId,target.item);
-                const answer=rows?structuredRateAnswer(question,target,rows):undefined;
+            const candidates=docs.map(d=>({id:d.id,name:d.name,status:d.status,versionId:d.active_version_id,warnings:d.warnings}));
+            const item=listedUnitPriceIntent(question);
+            let target=structuredRateTarget(question,candidates,history);
+            let rows=target?.document.versionId?await retrieveStructuredRateEvidence(tx,ws,[target.document.id],target.document.versionId,target.item):undefined;
+            if(!target&&item&&candidates.length>1){
+                rows=await retrieveStructuredRateEvidence(tx,ws,c.documentIds,null,item);
+                const located=rows?uniquelyLocatedRateDocument(candidates,rows):undefined;
+                if(located)target=structuredRateTarget(question,[located],history);
+            }
+            if(target?.document.versionId&&rows){
+                const answer=structuredRateAnswer(question,target,rows);
                 if(answer)structured={answer,documentId:target.document.id,versionId:target.document.versionId};
             }
         }
@@ -119,25 +128,24 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     // A whole-file summary of an already resolved document needs no generated
     // history index. The answer itself still requires fresh PDF evidence.
     const directSummary=route.kind==='content'&&!snapshot.structured?documentSummaryScope(question,documentContext,snapshot.history,snapshot.scope):undefined;
-    const plan=route.kind==='content'&&!snapshot.structured&&!directSummary&&!unitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
+    const directContent=route.kind==='content'&&!directSummary&&evidenceFirstQuestion(question);
+    const plan=route.kind==='content'&&!snapshot.structured&&!directSummary&&!directContent&&!listedUnitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
     if(plan)route=routeFromIntent(plan);
-    const reference=plannedReference(plan);
+    const reference=directContent?'independent' as const:plannedReference(plan);
     const chosenHistory=referenceHistory(plan,snapshot.history);
     const resolution=(snapshot.structured?{scope:[snapshot.structured.documentId],clarify:false}:undefined)??directSummary??((route.kind==='content'||route.kind==='discovery')?contentScope(question,documentContext,chosenHistory.turns,snapshot.scope,reference,{strict:chosenHistory.explicit}):{scope:snapshot.scope,clarify:false});
     const effectiveScope=resolution.scope;
     const turn=route.kind==='content'&&!snapshot.structured&&!directSummary&&!resolution.clarify?contextualTurn(question,documentContext,chosenHistory.turns,effectiveScope,reference):undefined;
     const selected=snapshot.docs.filter(d=>effectiveScope===null||effectiveScope.includes(d.id));
-    if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding))
-        throw new AppError(409,'REINDEX_REQUIRED','A selected document uses a previous embedding model. Replace it with the original PDF to re-index, or select other documents.');
     if(!resolution.clarify&&(route.kind==='content'||route.kind==='discovery')&&selected.some(d=>d.active_version_id&&!['ready','partial'].includes(d.status)))
         throw conflict('A document in this conversation is being updated or needs attention. Wait for it to finish, or start a chat with other documents.');
     const start={...snapshot,selected,effectiveScope,clarify:resolution.clarify,turn,
         provenance:route.kind==='provenance'?provenanceAnswer(attributedReply(snapshot.replies,plan?.turn),documentContext):undefined,
         ready:selected.filter(d=>['ready','partial'].includes(d.status)).length,
-        partialCount:selected.filter(d=>d.status==='partial').length,
-        partialIds:selected.filter(d=>d.status==='partial').map(d=>d.id),
+        partialCount:selected.filter(d=>d.status==='partial'||(['ready','partial'].includes(d.status)&&d.embedding_model!==activeModels.embedding)).length,
+        hasVectors:selected.some(d=>d.has_vectors),
         unavailableCount:selected.filter(d=>!['ready','partial'].includes(d.status)).length};
-    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,structuredRate:!!snapshot.structured,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
+    trace('ask.route',{conversationId:id,kind:route.kind,field:route.kind==='metadata'?route.field:undefined,semantic:!!plan,evidenceFirst:directContent,structuredRate:!!snapshot.structured,documentSummary:!!directSummary,reference:plan?.reference,referenceTurn:plan?.turn});
     trace('ask.scope',{conversationId:id,revision:start.revision,selectedDocumentIds:start.scope,effectiveDocumentIds:start.effectiveScope,clarificationRequired:start.clarify,ready:start.ready,partialCount:start.partialCount,unavailableCount:start.unavailableCount,historyCount:start.history.length});
     let answer: Answer = abstain();
     let dependencies: string[] = [];
@@ -195,12 +203,13 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         }else{
             trace('rag.cache_miss',{eligible:!!keys,embeddingHit:!!cached.vector});
             checkDeadline();
-            let embedding:number[]|null=cached.vector;
-            if(!embedding){
+            let embedding:number[]|null=start.hasVectors?cached.vector:null;
+            if(!embedding&&start.hasVectors){
                 try{embedding=(await traced('search.embedding',{model:activeModels.embedding,dimensions:activeModels.dimensions},()=>embedTexts([query])))[0]??null;if(!embedding)throw new AppError(503,'AI_INVALID_RESPONSE','The embedding provider returned no vector.');}
-                catch(error){if(!groqBackupEnabled||!embeddingUnavailable(error))throw error;trace('search.text_only',{reason:error instanceof AppError?error.code:'UNKNOWN'});}
+                catch(error){if(!embeddingUnavailable(error))throw error;trace('search.text_only',{reason:error instanceof AppError?error.code:'UNKNOWN'});}
                 if(embedding)embeddingWrite={key:vectorKey,vector:embedding};
             }
+            if(!start.hasVectors)trace('search.no_compatible_vectors');
             // Do not reuse a degraded answer after vector retrieval recovers.
             if(!embedding)keys=null;
             const retrieved=await forUser(userId,async(tx,ws)=>{
@@ -214,30 +223,22 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             checkDeadline();
             if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:proposeDocumentMatches,verify:verifyClaims,review:reviewClaims});
             else{
-                const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:directSummary?'overview':plan?.mode,originalQuestion:question,previous:start.turn,resolved:!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
+                const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:directSummary?'overview':plan?.mode,originalQuestion:question,previous:start.turn,resolved:directContent||!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
                 answer=result.answer;
                 // Semantic intent reuse requires independently proven unit price
                 // and one unambiguous source. Other questions use exact cache only.
                 const screened=keys?.semantic?screenEvidence(evidence):null;
                 semanticAllowed=!!screened&&screened.flagged===0&&start.ready===1&&start.partialCount===0&&start.unavailableCount===0&&verifiedUnitPrice(question,answer,screened.evidence);
-                if((coverageMode(question,start.ready)||plannedMode)&&answer.claims.length){
+                if(libraryWideQuestion(question)&&(coverageMode(question,start.ready)||plannedMode)&&answer.claims.length){
                     const covered=new Set(evidence.map(e=>e.documentId)).size;
                     if(covered<start.ready)answer={...answer,explanation:[answer.explanation,`Retrieved excerpts from ${covered} of ${start.ready} searchable documents; this is not an exhaustive comparison.`].filter(Boolean).join(' ')};
                 }
                 trace('rag_answer',{retrievedChunks:evidence.length,retrievedVersions:dependencies.length,partialCoverage:start.partialCount+start.unavailableCount>0,stage:result.stage,attempts:result.attempts,draftClaims:result.draftClaims,verifiedClaims:answer.claims.length});
             }
-            if(!embedding)answer={...answer,explanation:[answer.explanation,'Semantic vector search is temporarily unavailable. This answer uses extracted text and exact-term search; relevant passages may be missed.'].filter(Boolean).join(' ')};
+            const notices=answerCoverageNotes({vectorUsed:!!embedding,activeModel:activeModels.embedding,documents:start.selected,citedIds:answer.citations.map(c=>c.documentId),broad:route.kind==='discovery'||libraryWideQuestion(question),answered:answer.claims.length>0});
+            if(notices.length)answer={...answer,explanation:[answer.explanation,...notices].filter(Boolean).join(' ')};
         }
-        if (!cacheHit && answer.claims.length) {
-            const broad=route.kind==='discovery'||!!coverageMode(question,start.ready)||!!plannedMode||/\b(?:all|every|any|complete|across)\b/i.test(question);
-            const citedPartial=new Set(answer.citations.filter(c=>start.partialIds.includes(c.documentId)).map(c=>c.documentId)).size;
-            const partial=broad?start.partialCount:citedPartial;
-            const unavailable=broad?start.unavailableCount:0;
-            if(partial||unavailable){
-                const coverage=[partial?`${partial} ${partial===1?'source has':'sources have'} incomplete extraction or semantic indexing`:'',unavailable?`${unavailable} ${unavailable===1?'document is':'documents are'} not searchable`:''].filter(Boolean).join('; ');
-                answer={...answer,explanation:[answer.explanation,`Coverage: ${coverage}. Check the original sources.`].filter(Boolean).join(' ')};
-            }
-        }
+
     }
     checkDeadline();
     reportProgress('saving');

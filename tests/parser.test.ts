@@ -167,3 +167,29 @@ test('native column bands preserve all right-aligned rates, long labels and stag
     assert.deepEqual(rows.find(b=>b.source?.cells?.[0]==='Reservation cancelled before dispatch')?.source?.cells,['Reservation cancelled before dispatch','Reserved stock decreases; available stock increases.']);
     assert.ok(doc.blocks.some(b=>b.kind==='text'&&b.text.includes('A damage claim must include the purchase order number.')));
 });
+
+
+/** Native engineering-style numeric column headings, with independent graphic
+ * labels elsewhere on the page. The source is entirely synthetic. */
+function metricFixture():Buffer{
+    const text=(x:number,y:number,s:string)=>'BT /F1 10 Tf 1 0 0 1 '+x+' '+y+' Tm ('+s.replace(/([\\()])/g,'\\$1')+') Tj ET\n';
+    const x=[55,245,345,445];
+    const grid=[['Inclination','5/12','10/12','12/12'],['Surface area (sq ft)','215.2','2272.3','1991.2'],['Share (%)','4.8%','50.7%','44.5%']];
+    const stream=grid.flatMap((r,i)=>r.map((v,k)=>text(x[k]!,700-i*31,v))).join('')+text(55,570,'Individual diagram labels follow:')+text(230,440,'12')+text(350,400,'24')+text(130,370,'7');
+    const objs=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [4 0 R] /Count 1 >>','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>','<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>','<< /Length '+Buffer.byteLength(stream)+' >>\nstream\n'+stream+'endstream'];
+    let pdf='%PDF-1.4\n',offsets=[0];
+    for(const [i,obj] of objs.entries()){offsets.push(Buffer.byteLength(pdf));pdf+=(i+1)+' 0 obj\n'+obj+'\nendobj\n';}
+    const xref=Buffer.byteLength(pdf);
+    pdf+='xref\n0 '+offsets.length+'\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+offsets.length+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+    return Buffer.from(pdf);
+}
+test('native engineering matrices preserve numeric headings, associated units and original page spans',async()=>{
+    const parsed=await parseLocalPdf(metricFixture());
+    const rows=parsed.blocks.filter(b=>b.kind==='table');
+    assert.equal(rows.length,3);
+    assert.deepEqual(rows[1]?.source?.headers,['Inclination','Surface area (sq ft)','Share (%)']);
+    assert.deepEqual(rows[1]?.source?.cells,['10/12','2272.3','50.7%']);
+    assert.ok(rows.every(r=>r.pageNumber===1&&r.source?.spans?.length));
+    assert.ok(parsed.blocks.filter(b=>b.kind==='text').some(b=>b.text==='24'));
+    assert.ok(parsed.blocks.filter(b=>b.kind==='text').some(b=>b.text==='7'));
+});

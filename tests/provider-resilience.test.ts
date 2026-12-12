@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {AppError} from '../packages/core/errors.ts';
 import {GroqAI} from '../packages/providers/groq.ts';
-import {groqGenerationModel} from '../packages/providers/ai-models.ts';
+import {groqGenerationModel,selectedModels} from '../packages/providers/ai-models.ts';
 import {CloudflareAI} from '../packages/providers/cloudflare.ts';
 import {providerError,retryDelay,safeProviderCodes} from '../packages/providers/provider-errors.ts';
 import {aiPolicy,budgetLimits,chargeMilli,nextCircuit} from '../packages/core/ai-budget.ts';
@@ -49,4 +49,14 @@ test('backup budgets use tokens, not Cloudflare neurons',()=>{
     assert.equal(chargeMilli('groq','generation',{input:100,output:20}),120000);
     assert.equal(budgetLimits('groq','chat').global,aiPolicy.groqDailyTokens*1000);
     assert.ok(aiPolicy.groqMinuteTokens<=8000&&aiPolicy.groqDailyTokens<=200000);
+});
+
+
+test('generation preference and embedding identity are independent and model dimensions remain explicit',()=>{
+    const baseline=selectedModels('cloudflare');
+    const independent=selectedModels('cloudflare','openai');
+    assert.equal(baseline.embedding,'@cf/baai/bge-m3');assert.equal(baseline.dimensions,1024);
+    assert.equal(independent.embedding,'text-embedding-3-small');assert.equal(independent.dimensions,1536);
+    assert.equal(independent.generation,baseline.generation);
+    assert.equal(selectedModels('openai','cloudflare').generation,'gpt-4.1-mini');
 });

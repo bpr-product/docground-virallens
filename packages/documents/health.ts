@@ -11,3 +11,8 @@ export function indexWarnings(warnings:string[],missing:number):string[]{
 export function searchableStatus(warnings:string[]):'ready'|'partial'{
     return warnings.some(w=>!isOcrAdvisory(w))?'partial':'ready';
 }
+
+/** Extraction uncertainty and index coverage are independent properties. */
+export function extractionWarnings(warnings:string[]|null|undefined):string[]{
+    return (warnings??[]).filter(w=>!isSemanticWarning(w)&&!isOcrAdvisory(w));
+}
