@@ -1,15 +1,17 @@
 import type { Answer } from '../core/contracts.ts';
 import { AppError } from '../core/errors.ts';
-import { clarifyDocument, guidanceFor, type DocumentContext, type Route } from './routing.ts';
+import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type Route } from './routing.ts';
+import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,type LibraryQuery } from './library-query.ts';
 
-export const intents = ['content','count','list','inventory','updates','uploaded','version_uploaded','status','pages','size','discovery','provenance','social','recall','capability','clarify','outside_scope'] as const;
+export const intents = ['content','count','list','inventory','updates','uploaded','version_uploaded','status','pages','size','library_query','discovery','provenance','social','recall','capability','clarify','outside_scope'] as const;
 export const references = ['independent','previous','previous_set'] as const;
 export const answerModes = ['direct','overview','comparison','analysis','calculation','rephrase'] as const;
 export type AnswerMode = typeof answerModes[number];
-export type SemanticReference = Exclude<typeof references[number],'independent'>;
+export type SemanticReference = typeof references[number];
 export type IntentPlan = {
     intent: typeof intents[number]; reference: typeof references[number]; mode: AnswerMode;
     query: string; reply: string; turn: number; quote: string;
+    libraryOperation:LibraryQuery['operation'];libraryMetric:LibraryQuery['metric'];libraryFilter:LibraryQuery['filter'];libraryOrder:LibraryQuery['order'];libraryLimit:number;
 };
 export type ConversationReply = {question: string; answer: Answer};
 
@@ -40,6 +42,8 @@ export function validateIntent(plan: IntentPlan): IntentPlan {
         || typeof plan.quote!=='string'||plan.quote.length>700
         || ((plan.intent==='social'||plan.intent==='clarify')&&!plan.reply.trim())
         || (plan.intent==='discovery'&&!plan.query.trim())
+        || !libraryOperations.includes(plan.libraryOperation)||!libraryMetrics.includes(plan.libraryMetric)||!libraryFilters.includes(plan.libraryFilter)||!libraryOrders.includes(plan.libraryOrder)||!Number.isInteger(plan.libraryLimit)||plan.libraryLimit<0||plan.libraryLimit>100
+        || (plan.intent==='library_query'&&plan.libraryOperation==='sum'&&!['pages','size'].includes(plan.libraryMetric))
         || (plan.intent==='recall'&&(!plan.turn||!plan.quote.trim())))
         throw new AppError(503,'AI_INVALID_RESPONSE','The conversation planner returned an invalid operation. Please retry.',true);
     return plan;
@@ -50,6 +54,7 @@ export function routeFromIntent(plan: IntentPlan): Route {
         case 'content': return {kind:'content'};
         case 'discovery': return {kind:'discovery',topic:plan.query.trim().slice(0,400)};
         case 'provenance': return {kind:'provenance'};
+        case 'library_query':return {kind:'library_query',query:{operation:plan.libraryOperation,metric:plan.libraryMetric,filter:plan.libraryFilter,order:plan.libraryOrder,limit:plan.libraryLimit}};
         case 'count': case 'list': case 'inventory': case 'updates':
         case 'uploaded': case 'version_uploaded': case 'status': case 'pages': case 'size':
             return {kind:'metadata',field:plan.intent};
@@ -57,7 +62,7 @@ export function routeFromIntent(plan: IntentPlan): Route {
     }
 }
 export function plannedReference(plan:IntentPlan|undefined):SemanticReference|undefined {
-    return plan&&plan.reference!=='independent'?plan.reference:undefined;
+    return plan?.reference;
 }
 
 /** Turn numbers are aliases for server-owned, invalidation-bounded history,
@@ -65,7 +70,7 @@ export function plannedReference(plan:IntentPlan|undefined):SemanticReference|un
 export function attributedReply(history:ConversationReply[],turn=0):Answer|undefined {
     const recent=history.slice(-8);
     if(turn) return recent[turn-1]?.answer;
-    return [...recent].reverse().find(t=>t.answer.status!=='guidance'&&t.answer.contextRole!=='auxiliary')?.answer;
+    return [...recent].reverse().find(t=>t.answer.status!=='guidance'&&t.answer.contextRole!=='provenance')?.answer;
 }
 
 export function conversationReply(plan:IntentPlan,history:ConversationReply[]):Answer {
@@ -84,7 +89,7 @@ export function conversationReply(plan:IntentPlan,history:ConversationReply[]):A
                 return guidance('Earlier in this conversation, you told me: “'+quote+'”');
             return {status:'clarification_required',claims:[],citations:[],explanation:'I could not verify that detail in our current conversation. Could you tell me again?'};
         }
-        default:return clarifyDocument();
+        default:throw new AppError(500,'INTENT_EXECUTION_MISMATCH','The selected operation is not a conversational reply.');
     }
 }
 
@@ -109,4 +114,16 @@ export function plannedPrompt(prompt:string,plan:IntentPlan|undefined):string {
 }
 export function plannedCoverage(plan:IntentPlan|undefined,ready:number):'page'|'document'|null {
     return plan&&['overview','comparison','analysis'].includes(plan.mode)?(ready===1?'page':'document'):null;
+}
+
+/** Only stable, unambiguous operations bypass semantic planning. In
+ * particular, a regex for "uploaded" or "status" must not swallow a mixed
+ * natural-language question. The legacy parser remains for cheap exact
+ * inventory/help/discovery operations and historical compatibility. */
+export function initialRoute(question:string):Route{
+    const route=routeQuestion(question);
+    if(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))return route;
+    if(route.kind==='guidance'&&isCapabilityQuestion(question))return route;
+    if(route.kind==='provenance'||route.kind==='discovery')return route;
+    return {kind:'content'};
 }
