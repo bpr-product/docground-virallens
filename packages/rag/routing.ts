@@ -109,7 +109,8 @@ export function clarifyDocument(): Answer {
 export function recentTurn(history: HistoryTurn[], docs: DocumentContext[]): HistoryTurn | undefined {
     for (const turn of [...history].reverse()) {
         const route = routeQuestion(turn.question);
-        if ((turn.contextRole === 'auxiliary'||turn.contextRole==='provenance') || turn.status === 'guidance' || route.kind === 'guidance' || route.kind === 'provenance' || (route.kind === 'metadata' && ['count','list','inventory','updates'].includes(route.field))) continue;
+        if (turn.contextRole==='auxiliary'||turn.contextRole==='provenance'||turn.status==='guidance')continue;
+        if(!turn.contextRole&&(route.kind==='guidance'||route.kind==='provenance'||(route.kind==='metadata'&&['count','list','inventory','updates'].includes(route.field))))continue;
         if (!turn.sources.length || (turn.status && !['answered','conflicting_evidence','metadata'].includes(turn.status))) return undefined;
         if (turn.sources.some(s => !docs.some(d => d.id === s.documentId && d.versionId === s.versionId && ['ready','partial'].includes(d.status)))) return undefined;
         return turn;
@@ -194,7 +195,7 @@ export function isFollowup(question: string): boolean {
 export function contextualTurn(question:string, docs:DocumentContext[], history:HistoryTurn[], scope:string[]|null, semanticReference?:SemanticReference): HistoryTurn|undefined {
     if(semanticReference==='independent'||(!semanticReference&&!isFollowup(question)))return undefined;
     const turn=recentTurn(history,docs);
-    if(!turn || (turn.status && turn.status!=='answered' && turn.status!=='conflicting_evidence') || turn.contextRole==='discovery' || routeQuestion(turn.question).kind!=='content')return undefined;
+    if(!turn || (turn.status && turn.status!=='answered' && turn.status!=='conflicting_evidence') || turn.contextRole==='discovery' || (!turn.contextRole&&routeQuestion(turn.question).kind!=='content'))return undefined;
     const names=namedDocuments(question,docs);
     if(names.unknown||names.ambiguous||names.named.some(d=>!turn.sources.some(s=>s.documentId===d.id)))return undefined;
     if(scope && turn.sources.some(s=>!scope.includes(s.documentId)))return undefined;
