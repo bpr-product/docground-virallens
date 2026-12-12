@@ -122,7 +122,7 @@ export function chatErrorDetails(error:unknown):{message:string;retry:boolean;re
         AI_PROVIDER_INPUT_LIMIT:'This request is too large for the available AI model. Select fewer sources or ask a narrower question.',
         AI_INPUT_BUDGET:'Your question and source context are too large. Select fewer sources or ask a narrower question.',
         AI_DEADLINE:'The answer took too long to complete. Try a more specific question.',
-        AI_INVALID_RESPONSE:'The answer could not be validated. Try a more specific question; no unverified answer was saved.',
+        AI_INVALID_RESPONSE:'I could not validate the response. Retry your question, or edit it if you want to be more specific. Your files have not changed.',
     };
     return {message:messages[code]??error.message,capacity:['AI_BUSY','AI_PROVIDER_LIMIT','AI_QUOTA_EXHAUSTED','AI_BUDGET_EXHAUSTED','AI_RATE_LIMITED','AI_PROVIDER_WINDOW','AI_CIRCUIT_OPEN'].includes(code),retry:error.retryable!==false&&!['AI_INPUT_BUDGET','AI_PROVIDER_INPUT_LIMIT','AI_REQUEST_BUDGET','AI_AUTHORIZATION_FAILED','AI_MODEL_UNAVAILABLE','AUTH_REQUIRED','INVALID_INPUT'].includes(code),reference:error.requestId};
 }

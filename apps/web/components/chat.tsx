@@ -7,7 +7,7 @@ import { useDismiss } from '../lib/use-dismiss';
 import { evidenceSummary, claimMarkers, formatLibraryText, catalogSections, copyableAnswer, followUpQuestions } from '../lib/answer-details';
 import { requestProgressLabel, scopeCoverage } from '../lib/chat-request';
 import type { ChatPhase,RequestStage } from '../lib/chat-request';
-export function ChatView({ name, chat, docs, scope, setScope, onAsk, onLibrary, onSource, busy, phase, progress, pending, error, errorRetry, errorReference, errorCapacity, onRetry }: {
+export function ChatView({ name, chat, docs, scope, setScope, onAsk, onLibrary, onSource, busy, otherBusy, onOpenPending, phase, progress, pending, error, errorRetry, errorReference, errorCapacity, onRetry }: {
     name: string;
     chat: ChatData | undefined;
     docs: DocumentItem[];
@@ -17,6 +17,8 @@ export function ChatView({ name, chat, docs, scope, setScope, onAsk, onLibrary, 
     onLibrary: () => void;
     onSource: (m: Message, citationId?:string) => void;
     busy: boolean;
+    otherBusy:boolean;
+    onOpenPending?:()=>void;
     phase: ChatPhase;
     progress?:RequestStage|null;
     pending: string;
@@ -26,6 +28,7 @@ export function ChatView({ name, chat, docs, scope, setScope, onAsk, onLibrary, 
     errorCapacity?:boolean;
     onRetry: () => void;
 }) {
+    const blocked=busy||otherBusy;
     const [question, setQuestion] = useState(''), [scopeOpen, setScopeOpen] = useState(false);
     const bottom = useRef<HTMLDivElement>(null), composer = useRef<HTMLTextAreaElement>(null);
     const active = chat ? chat.documentIds : scope;
@@ -49,7 +52,7 @@ export function ChatView({ name, chat, docs, scope, setScope, onAsk, onLibrary, 
     const last=messages.at(-1);
     const followups=last&&!busy&&!pending&&!updating?followUpQuestions(last.answer,last.question,visible):[];
     useEffect(() => { bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' }); }, [messages.length, pending, busy, phase, error]);
-    function submit() { const q = question.trim(); if (!q || busy)
+    function submit() { const q = question.trim(); if (!q || blocked)
         return; setQuestion(''); onAsk(q); }
     const single = ready.length === 1 && visible.length === 1 ? ready[0] : undefined;
     const prompts = single ? ['Summarize this document in a few points.', 'What dates, deadlines or amounts does it mention?', 'How many pages does it have, and when was it added?'] : ['Summarize the key points across my documents.', 'What dates, deadlines or amounts should I know about?', 'Which documents do I have, and how long is each?'];
@@ -76,22 +79,23 @@ export function ChatView({ name, chat, docs, scope, setScope, onAsk, onLibrary, 
                 <h1>{greeting}</h1>
                 <p>{single ? <>What would you like to know about <strong>{single.name}</strong>?</> : ready.length ? `What would you like to know from your ${ready.length} searchable documents?` : visible.length ? 'No documents in this scope are searchable yet. You can inspect processing details in your library.' : 'Add a PDF to your library, then ask about it. Document answers link to supporting passages.'}</p>
                 {!ready.length && <button className="primary" onClick={onLibrary}><Plus size={16}/> {docs.length?'Open library':'Add your first PDF'}</button>}
-                <div className="prompt-list">{(ready.length ? prompts : emptyPrompts).map((p, i) => <button disabled={busy || (ready.length > 0 && updating && i !== 2)} key={p} onClick={() => onAsk(p)}>{promptIcons[ready.length||i===0?i:2]}<span>{p}</span></button>)}</div>
+                <div className="prompt-list">{(ready.length ? prompts : emptyPrompts).map((p, i) => <button disabled={blocked || (ready.length > 0 && updating && i !== 2)} key={p} onClick={() => onAsk(p)}>{promptIcons[ready.length||i===0?i:2]}<span>{p}</span></button>)}</div>
             </div> : <div className="messages">
-                {messages.map(m => <MessageView key={m.id} fresh={!seen.has(m.id)} message={m} onSource={citationId => onSource(m, citationId)} onReask={() => onAsk(m.question)} canReask={!busy && !updating && ready.length > 0}/>)}
+                {messages.map(m => <MessageView key={m.id} fresh={!seen.has(m.id)} message={m} onSource={citationId => onSource(m, citationId)} onReask={() => onAsk(m.question)} canReask={!blocked && !updating && ready.length > 0}/>)}
                 {pending && <div className="message-pair"><div className="user-bubble">{pending}</div>{busy && <Reading label={requestProgressLabel(phase,progress)}/>}</div>}
             </div>}
             {followups.length>0&&<div className="followups" aria-label="Suggested next questions"><span>Continue exploring</span>{followups.map(q=><button key={q} type="button" onClick={()=>{setQuestion(q);composer.current?.focus();}}><span>{q}</span><ArrowUpRight size={14}/></button>)}</div>}
-            {!busy && error && <div className={`chat-error notice ${errorCapacity?'calm':'error'}`} role="alert"><div className="error-recovery"><span>{error}</span>{errorReference&&<small>Reference: {errorReference}</small>}<div>{pending&&errorRetry&&<button className="text-link" onClick={onRetry}>Retry question</button>}{pending&&<button className="text-link" onClick={()=>{setQuestion(pending);composer.current?.focus();}}>Edit question</button>}<button className="text-link" onClick={onLibrary}>Open library</button></div></div></div>}
+            {!busy && error && <div className={`chat-error notice ${errorCapacity?'calm':'error'}`} role="alert"><div className="error-recovery"><span>{error}</span>{errorReference&&<small>Reference: {errorReference}</small>}<div>{pending&&errorRetry&&!otherBusy&&<button className="text-link" onClick={onRetry}>Retry question</button>}{pending&&<button className="text-link" onClick={()=>{setQuestion(pending);composer.current?.focus();}}>Edit question</button>}<button className="text-link" onClick={onLibrary}>Open library</button></div></div></div>}
             <div ref={bottom}/>
         </div>
         <div className="composer-area">
+            {otherBusy&&<div className="subtle-notice" role="status"><LoaderCircle size={13} className="spin"/> Another conversation is generating an answer. You can browse or draft a question here. {onOpenPending&&<button type="button" className="text-link" onClick={onOpenPending}>View conversation</button>}</div>}
             {active?.length === 0 && chat && <div className="notice warn"><AlertTriangle size={15}/> The documents in this conversation were removed. Start a new conversation to pick others.</div>}
             {updating && <div className="notice warn"><AlertTriangle size={15}/> A document is being updated or needs attention. Finish the update, or start a conversation with other documents.</div>}
             {!updating && incomplete.length > 0 && <div className="subtle-notice" title={incomplete.map(d => `${d.name}: ${d.status}`).join('\n')}><AlertTriangle size={13}/> {coverage.searchable} of {visible.length} documents searchable · {coverageText}. <button type="button" className="text-link" onClick={onLibrary}>View documents</button></div>}
             <form className="composer" onSubmit={e => { e.preventDefault(); submit(); }}>
                 <textarea ref={composer} aria-keyshortcuts="/" aria-label={single ? `Ask about ${single.name}` : 'Ask about your documents'} placeholder={single ? `Ask about ${single.name}…` : ready.length ? 'Ask about your documents…' : 'Ask about your library…'} rows={2} maxLength={4000} value={question} onChange={e => setQuestion(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }}/>
-                <div className="composer-bottom"><span><span className="tiny-dot"/> {ready.length} searchable {ready.length === 1 ? 'document' : 'documents'}</span><button className="send" aria-label="Send question" disabled={busy || !question.trim()}>{busy ? <LoaderCircle size={17} className="spin"/> : <ArrowUp size={17}/>}</button></div>
+                <div className="composer-bottom"><span><span className="tiny-dot"/> {ready.length} searchable {ready.length === 1 ? 'document' : 'documents'}</span><button className="send" aria-label="Send question" disabled={blocked || !question.trim()}>{busy ? <LoaderCircle size={17} className="spin"/> : <ArrowUp size={17}/>}</button></div>
             </form>
             <p className="composer-foot">Document answers use your sources. AI can still make mistakes, so check supporting passages.</p>
         </div>

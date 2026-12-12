@@ -16,5 +16,5 @@ export const notFound = () => new AppError(404, 'NOT_FOUND', 'This resource is u
 export const conflict = (message: string) => new AppError(409, 'STATE_CHANGED', message, true);
 export const invalid = (message: string, code = 'INVALID_DOCUMENT') => new AppError(422, code, message);
 export function problem(error: AppError, requestId: string) {
-    return { type: `urn:docground:error:${error.code.toLowerCase()}`, title: error.code.replaceAll('_', ' '), status: error.status, code: error.code, detail: error.message, requestId, retryable: error.retryable };
+    return { type: `urn:docground:error:${error.code.toLowerCase()}`, title: error.code.replaceAll('_', ' '), status: error.status, code: error.code, detail: error.code==='AI_INVALID_RESPONSE'?'I could not validate the response. Please retry your question. Your files have not changed.':error.message, requestId, retryable: error.retryable };
 }
