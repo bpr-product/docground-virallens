@@ -4,6 +4,7 @@ import { acquireChat, releaseChat, reserveCall, settleCall } from '../database/a
 import { normalizeProviderError } from './provider-errors.ts';
 import { trace, traceError } from '../core/trace.ts';
 import { AppError } from '../core/errors.ts';
+import { duringProgress } from '../core/request-progress.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CallProvider } from './ai-models.ts';
 
@@ -28,7 +29,7 @@ export async function guardedAI<T>(estimate:CallEstimate,fn:(signal:AbortSignal,
             catch(error){
                 if(!(error instanceof AppError)||error.code!=='AI_PROVIDER_WINDOW'||!error.retryAfterMs||attempt>=2||error.retryAfterMs>61000||Date.now()+error.retryAfterMs+5000>=work.deadline)throw error;
                 trace('ai.provider_window_wait',{provider,ms:error.retryAfterMs});
-                try{await sleep(error.retryAfterMs,undefined,{signal:work.signal});}catch{checkDeadline();throw error;}
+                try{await duringProgress('waiting_capacity',()=>sleep(error.retryAfterMs!,undefined,{signal:work.signal}));}catch{checkDeadline();throw error;}
             }
         }
     };

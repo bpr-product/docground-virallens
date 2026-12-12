@@ -17,7 +17,7 @@
     "worker": "tsx apps/worker/src/worker.ts",
     "migrate": "tsx packages/database/migrate.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w @docground/web",
-    "test": "node --experimental-strip-types --test tests/core.test.ts tests/auth-client.test.ts tests/cloudflare.test.ts tests/answering.test.ts tests/chat-request.test.ts tests/library-routing.test.ts tests/history.test.ts tests/supabase-storage.test.ts tests/answer-details.test.ts tests/quality-improvements.test.ts tests/conversation-flow.test.ts tests/resource-controls.test.ts tests/cache-safety.test.ts tests/provider-resilience.test.ts",
+    "test": "node --experimental-strip-types --test tests/core.test.ts tests/auth-client.test.ts tests/cloudflare.test.ts tests/answering.test.ts tests/chat-request.test.ts tests/library-routing.test.ts tests/history.test.ts tests/supabase-storage.test.ts tests/answer-details.test.ts tests/quality-improvements.test.ts tests/conversation-flow.test.ts tests/resource-controls.test.ts tests/cache-safety.test.ts tests/provider-resilience.test.ts tests/product-experience.test.ts",
     "build": "npm run build -w @docground/web",
     "start": "docker compose up --build",
     "migrate:local": "tsx --env-file=.env packages/database/migrate.ts",

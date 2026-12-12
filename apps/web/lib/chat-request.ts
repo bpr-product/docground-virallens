@@ -97,3 +97,30 @@ export function chatPhaseLabel(phase: ChatPhase): string {
     if (phase === 'recovering') return 'Connection interrupted. Checking whether your answer was saved…';
     return 'Searching and checking your sources…';
 }
+
+export type RequestStage='checking'|'planning'|'searching'|'drafting'|'verifying'|'waiting_capacity'|'saving';
+export type RequestProgress={stage:RequestStage|null;startedAt?:number;updatedAt?:number};
+const progressLabels:Record<RequestStage,string>={
+    checking:'Checking your library…',planning:'Understanding your question…',searching:'Finding relevant passages…',drafting:'Preparing an answer from your sources…',verifying:'Checking claims against their citations…',waiting_capacity:'Waiting for AI capacity · no need to retry',saving:'Saving your answer…',
+};
+export function requestProgressLabel(phase:ChatPhase,stage:RequestStage|null|undefined):string{
+    return phase!=='answering'?chatPhaseLabel(phase):stage?progressLabels[stage]??'Working on your question…':'Working on your question…';
+}
+export function chatErrorDetails(error:unknown):{message:string;retry:boolean;reference?:string}{
+    if(!(error instanceof ApiError))return {message:'The connection was interrupted. Retry will check whether your answer was saved.',retry:true};
+    const code=error.code;
+    const messages:Record<string,string>={
+        AI_PROVIDER_LIMIT:'The AI provider is restricting requests. Your PDFs are still available. Try again later or open your library.',
+        AI_QUOTA_EXHAUSTED:'The AI usage allowance is currently exhausted. Your PDFs and saved answers are still available.',
+        AI_BUDGET_EXHAUSTED:'The shared AI allowance is currently in use. Try again later or review your saved answers.',
+        AI_RATE_LIMITED:'The AI provider is busy. Try again later.',
+        AI_PROVIDER_WINDOW:'AI capacity is temporarily full. Try again when capacity becomes available.',
+        AI_CIRCUIT_OPEN:'AI service is temporarily unavailable. Your files and history are unchanged.',
+        AI_REQUEST_BUDGET:'This request requires more AI processing than available. Ask a narrower question.',
+        AI_PROVIDER_INPUT_LIMIT:'This request is too large for the available AI model. Select fewer sources or ask a narrower question.',
+        AI_INPUT_BUDGET:'Your question and source context are too large. Select fewer sources or ask a narrower question.',
+        AI_DEADLINE:'The answer took too long to complete. Try a more specific question.',
+        AI_INVALID_RESPONSE:'The answer could not be validated. Try a more specific question; no unverified answer was saved.',
+    };
+    return {message:messages[code]??error.message,retry:error.retryable!==false&&!['AI_INPUT_BUDGET','AI_PROVIDER_INPUT_LIMIT','AI_REQUEST_BUDGET','AI_AUTHORIZATION_FAILED','AI_MODEL_UNAVAILABLE','AUTH_REQUIRED','INVALID_INPUT'].includes(code),reference:error.requestId};
+}

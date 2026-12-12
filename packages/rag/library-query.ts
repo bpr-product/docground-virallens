@@ -125,7 +125,7 @@ export function queryLibrary(query:LibraryQuery,rows:LibraryRow[],now=new Date()
         add(matched.length+' '+filterLabel[query.filter]+' document'+(matched.length===1?'':'s')+' in this scope'+(selected.length<matched.length?'; showing '+selected.length:'')+'.');
         selected.forEach(r=>add(rowText(r,query.metric)));
     }
-    return {...base,contextRole:subjects.length?'discovery':'auxiliary',subjectSources:subjects.map(r=>({documentId:r.id,versionId:r.versionId!,documentName:r.name}))};
+    return {...base,catalogSections:[{label:query.operation==='count'?'Document count':query.operation==='sum'?'Total '+label[query.metric].toLowerCase():query.operation==='max'?'Highest '+label[query.metric].toLowerCase():query.operation==='min'?'Lowest '+label[query.metric].toLowerCase():label[query.metric],start:0,end:claims.length}],contextRole:subjects.length?'discovery':'auxiliary',subjectSources:subjects.map(r=>({documentId:r.id,versionId:r.versionId!,documentName:r.name}))};
 }
 
 /** All results use the same authenticated snapshot. Do not combine rankings
@@ -141,7 +141,9 @@ export function queryLibraryBatch(queries:LibraryQuery[],rows:LibraryRow[],now=n
         for(const source of answer.metadataSources??[])sources.set(JSON.stringify([source.documentId,source.versionId,source.field]),source);
         for(const subject of answer.subjectSources??[])subjects.set(JSON.stringify([subject.documentId,subject.versionId]),subject);
     }
-    return {status:'metadata',claims:results.flatMap(a=>a.claims),citations:[],metadataSources:[...sources.values()],
+    let offset=0;
+    const catalogSections=results.flatMap(a=>{const sections=(a.catalogSections??[]).map(s=>({...s,start:s.start+offset,end:s.end+offset}));offset+=a.claims.length;return sections;});
+    return {status:'metadata',claims:results.flatMap(a=>a.claims),citations:[],metadataSources:[...sources.values()],catalogSections,
         explanation:results[0]!.explanation+' Each requested operation was evaluated separately over the selected library records.',
         contextRole:subjects.size?'discovery':'auxiliary',subjectSources:[...subjects.values()]};
 }

@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ExternalLink, FileText, X, LoaderCircle, AlertTriangle } from 'lucide-react';
 import type { Citation, Source, DocumentItem, Message } from '../lib/api';
 import { api, ApiError, fileUrl, messageOf } from '../lib/api';
+import { documentHealth,previewVersion } from '../lib/document-health';
 import { evidenceSummary, highlightedExcerpt, formatLibraryDate, formatLibraryText } from '../lib/answer-details';
 
 export type Selection = { type: 'answer'; messageId: string; citationId?: string } | { type: 'document'; document: DocumentItem };
@@ -33,7 +34,7 @@ export function SourcePanel({ selection, message, onClose, workspaceId }: {
     const query=useQuery({queryKey:['citation',workspaceId,messageId,citation?.id],queryFn:({signal})=>api<Source>(`/messages/${messageId}/citations/${citation!.id}`,{signal}),enabled:!!messageId&&!!citation,retry:false,refetchOnMount:'always'});
     const source=query.isError?undefined:query.data;
     const doc=selection.type==='document'?selection.document:null;
-    const url=source?fileUrl(source.documentId,source.versionId,source.pageNumber):doc?.activeVersionId?fileUrl(doc.id,doc.activeVersionId):null;
+    const url=source?fileUrl(source.documentId,source.versionId,source.pageNumber):doc&&previewVersion(doc)?fileUrl(doc.id,previewVersion(doc)!):null;
     const excerpt=source?highlightedExcerpt(source.content,source.quote):null;
     const denied=query.error instanceof ApiError&&[401,403,404].includes(query.error.status);
     const available=selection.type==='document'||(answer&&answer.status!=='invalidated'&&!denied);
@@ -46,6 +47,8 @@ export function SourcePanel({ selection, message, onClose, workspaceId }: {
         <div className="source-panel-body">
         {!available?<div className="notice warn">This answer is no longer available. Ask again using your current documents.</div>:doc?<>
             <div className="source-file"><span className="file-icon"><FileText size={22}/></span><div><h3>{doc.name}</h3><p>{doc.pageCount===null?'Page count unavailable':`${doc.pageCount} pages`}</p></div></div>
+            {documentHealth(doc).coverage&&<p className="evidence-note">{documentHealth(doc).coverage}</p>}
+            {documentHealth(doc).issues.map((issue,i)=><div key={i} className="doc-health-issue"><strong>{issue.title}</strong><p>{issue.detail}</p></div>)}
             {url&&<><a href={url} target="_blank" rel="noopener noreferrer" className="secondary full"><ExternalLink size={16}/> Open original PDF</a><div className="pdf-preview"><iframe title="Original PDF preview" src={url} sandbox="allow-same-origin" referrerPolicy="no-referrer"/></div></>}
         </>:<>
             <div className="evidence-overview"><p className="evidence-question">{message?.question}</p><p className="evidence-counts">{[`${summary?.documents??0} ${(summary?.documents??0)===1?'document':'documents'}`,groups.length>0?`${groups.length} ${groups.length===1?'passage':'passages'}`:'',records.size>0?'Library records':''].filter(Boolean).join(' · ')}</p></div>

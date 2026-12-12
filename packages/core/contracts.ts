@@ -31,4 +31,6 @@ export type Answer = {
     explanation: string;
     citations: Citation[];
     metadataSources?: MetadataSource[];
+    /** Server-computed display groups over the existing claims, not model markup. */
+    catalogSections?: {label:string;start:number;end:number}[];
 };

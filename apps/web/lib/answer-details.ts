@@ -47,3 +47,37 @@ export function formatLibraryText(value:string,timeZone?:string):string {
 export function claimMarkers(answer:Answer,claimIndex:number):{index:number;citationId:string}[] {
     return evidenceGroups(answer.citations).flatMap((group,index)=>group.claimIndexes.includes(claimIndex)?[{index:index+1,citationId:group.citation.id}]:[]);
 }
+
+export function catalogSections(answer:Answer){
+    const sections=answer.catalogSections;
+    if(answer.status!=='metadata'||!sections?.length)return null;
+    let next=0;
+    for(const s of sections){if(!s.label||!Number.isInteger(s.start)||!Number.isInteger(s.end)||s.start!==next||s.end<=s.start||s.end>answer.claims.length)return null;next=s.end;}
+    return next===answer.claims.length?sections:null;
+}
+/** Copy only what is already displayed, with source numbers and provenance. */
+export function copyableAnswer(answer:Answer):string{
+    const groups=evidenceGroups(answer.citations),lines=answer.claims.map((c,i)=>{
+        const refs=claimMarkers(answer,i).map(m=>'['+m.index+']').join(' ');
+        return (answer.status==='metadata'?formatLibraryText(c.text):c.text)+(refs?' '+refs:'');
+    });
+    if(answer.explanation)lines.push(answer.status==='metadata'?formatLibraryText(answer.explanation):answer.explanation);
+    if(groups.length)lines.push('Sources:\n'+groups.map((g,i)=>'['+(i+1)+'] '+g.citation.documentName+' — page '+g.citation.pageNumber).join('\n'));
+    return lines.join('\n\n');
+}
+/** Optional navigation prompts derived from verified current subject identities.
+ * They are questions, not precomputed facts; asking one uses the ordinary flow. */
+export function followUpQuestions(answer:Answer,question:string,documents:import('./api.ts').DocumentItem[]):string[]{
+    if(answer.status!=='answered'&&answer.status!=='metadata')return [];
+    const current=(answer.subjectSources??answer.citations).filter(s=>documents.some(d=>d.id===s.documentId&&d.activeVersionId===s.versionId&&['ready','partial'].includes(d.status)));
+    const names=[...new Set(current.map(s=>s.documentName))];
+    let candidates:string[]=[];
+    if(answer.status==='answered'&&answer.citations.length){
+        candidates=answer.contextRole==='provenance'?['Explain the previous answer in simpler terms.']:['Explain that in simpler terms.','Which documents support this answer?'];
+        if(names.length===1)candidates.push('When did I upload '+names[0]+'?');
+    }else if(answer.status==='metadata'){
+        if(names.length===1)candidates.push('Summarize '+names[0]+'.');
+        if(documents.length>1)candidates.push('Which document has the most pages?','What is the total size of my documents?');
+    }
+    return candidates.filter(q=>q.toLowerCase().replace(/[.?!]+$/,'')!==question.trim().toLowerCase().replace(/[.?!]+$/,'')).slice(0,3);
+}
