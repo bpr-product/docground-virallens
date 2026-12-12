@@ -68,6 +68,7 @@ export function copyableAnswer(answer:Answer):string{
 /** Optional navigation prompts derived from verified current subject identities.
  * They are questions, not precomputed facts; asking one uses the ordinary flow. */
 export function followUpQuestions(answer:Answer,question:string,documents:import('./api.ts').DocumentItem[]):string[]{
+    if(answer.status==='clarification_required'&&answer.clarificationKind==='document')return documents.filter(d=>['ready','partial'].includes(d.status)).slice(0,5).map(d=>question.trim()+' (Use the document '+JSON.stringify(d.name)+'.)');
     if(answer.status!=='answered'&&answer.status!=='metadata')return [];
     const current=(answer.subjectSources??answer.citations).filter(s=>documents.some(d=>d.id===s.documentId&&d.activeVersionId===s.versionId&&['ready','partial'].includes(d.status)));
     const names=[...new Set(current.map(s=>s.documentName))];

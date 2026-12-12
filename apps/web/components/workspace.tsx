@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, Files, LogOut, Menu, MessageSquare, Plus, X, Trash2, LoaderCircle, Monitor, Sun, Moon } from 'lucide-react';
 import { Brand } from './brand';
+import { ConfirmationDialog } from './confirmation-dialog';
 import { Documents } from './documents';
 import { ChatView } from './chat';
 import { SourcePanel } from './source-panel';
@@ -24,6 +25,8 @@ export function Workspace({ session, onSignOut }: {
     // Cache keys must remain isolated even if another tab changes the session.
     const workspaceId = session.workspace.id;
     const [view,setView]=useState<'chat'|'documents'>('chat'),[chatId,setChatId]=useState<string|null>(null),[scope,setScope]=useState<string[]|null>(null),[selection,setSelection]=useState<Selection|null>(null),[mobile,setMobile]=useState(false),[account,setAccount]=useState(false),[error,setError]=useState('');
+    const [deleteTarget,setDeleteTarget]=useState<Conversation|null>(null),[deleting,setDeleting]=useState(false),[deleteError,setDeleteError]=useState('');
+    const deletionActive=useRef(false);
     const [historyEpoch,setHistoryEpoch]=useState(0),[draftKey,setDraftKey]=useState('draft:0');
     const [requests]=useState(()=>new ConversationRequests());
     const [runs,setRuns]=useState(()=>requests.snapshot());
@@ -142,18 +145,26 @@ export function Workspace({ session, onSignOut }: {
             publish();
         }
     }
-    async function removeChat(id: string) { if (!window.confirm('Delete this conversation and its messages?'))
-        return; try {
-        await api(`/conversations/${id}`, { method: 'DELETE' });
-        requests.cancel(id);publish();
-        if (id === selectedKey.current)
-            resetChat();
-        client.removeQueries({ queryKey: ['chat', workspaceId, id] });
-        await refresh();
+    function confirmDelete(c:Conversation){if(deletionActive.current)return;setDeleteError('');setDeleteTarget(c);}
+    async function removeChat(){
+        if(!deleteTarget||deletionActive.current)return;
+        const id=deleteTarget.id;
+        deletionActive.current=true;setDeleting(true);setDeleteError('');
+        try{
+            try{await api('/conversations/'+id,{method:'DELETE'});}
+            catch(error){if(!(error instanceof ApiError)||error.status!==404)throw error;}
+            // Only a confirmed deletion (or an already absent conversation)
+            // fences that conversation's pending turn. Other chats are untouched.
+            requests.cancel(id);publish();
+            await client.cancelQueries({queryKey:['conversations',workspaceId]});
+            if(id===selectedKey.current)resetChat();
+            client.removeQueries({queryKey:['chat',workspaceId,id]});
+            client.setQueriesData<Conversation[]>({queryKey:['conversations',workspaceId]},old=>old?.filter(c=>c.id!==id));
+            setDeleteTarget(null);
+            void client.invalidateQueries({queryKey:['conversations',workspaceId]});
+        }catch(e){setDeleteError(messageOf(e));}
+        finally{deletionActive.current=false;setDeleting(false);}
     }
-    catch (e) {
-        setError(messageOf(e));
-    } }
     async function logout() { try {
         await onSignOut();
     }
@@ -178,7 +189,7 @@ export function Workspace({ session, onSignOut }: {
         <div className="recent" aria-label="Recent conversations">
             {conversations.length === 0
                 ? chats.isPending ? <div className="skeleton-list" aria-label="Loading conversations">{[72, 54, 64].map(w => <span key={w} className="skeleton" style={{ width: `${w}%` }}/>)}</div> : <p className="nav-empty">{chats.error ? 'Could not load conversations.' : 'Your conversations will appear here.'}</p>
-                : groupByDay(conversations).map(([label,items])=><div key={label} className="recent-group"><span className="nav-label">{label}</span>{items.map(c => <div key={c.id} className={`recent-row ${c.id === chatId && view === 'chat' ? 'selected' : ''}`}><button className="recent-title" title={c.title} aria-current={c.id === chatId && view === 'chat' ? 'page' : undefined} onClick={() => openChat(c)}><span>{c.title}</span>{runs.entries.get(c.id)?.busy&&<LoaderCircle size={13} className="spin recent-pending" aria-label="Answer in progress"/>}</button><button className="recent-delete" aria-label={`Delete ${c.title}`} onClick={() => void removeChat(c.id)}><Trash2 size={14}/></button></div>)}</div>)}
+                : groupByDay(conversations).map(([label,items])=><div key={label} className="recent-group"><span className="nav-label">{label}</span>{items.map(c => <div key={c.id} className={`recent-row ${c.id === chatId && view === 'chat' ? 'selected' : ''}`}><button className="recent-title" title={c.title} aria-current={c.id === chatId && view === 'chat' ? 'page' : undefined} onClick={() => openChat(c)}><span>{c.title}</span>{runs.entries.get(c.id)?.busy&&<LoaderCircle size={13} className="spin recent-pending" role="img" aria-label="Answer in progress"/>}</button><button className="recent-delete" aria-label={`Delete ${c.title}`} onClick={() => confirmDelete(c)}><Trash2 size={14}/></button></div>)}</div>)}
         </div>
         <div className="sidebar-footer" ref={accountRef}>
             {account && <div className="account-menu" role="menu"><span>{session.user.email}</span><div className="theme-row"><span id="theme-label">Appearance</span><div className="theme-switch" role="group" aria-labelledby="theme-label">{([['system', Monitor, 'Match system'], ['light', Sun, 'Light'], ['dark', Moon, 'Dark']] as const).map(([value, Icon, label]) => <button key={value} type="button" role="menuitemradio" aria-checked={theme === value} aria-label={label} title={label} onClick={() => setTheme(value)}><Icon size={14}/></button>)}</div></div><button className="menu-item" role="menuitem" onClick={() => void logout()}><LogOut size={15}/> Sign out</button></div>}
@@ -186,5 +197,5 @@ export function Workspace({ session, onSignOut }: {
         </div>
     </>;
 
-    return <main className="app-shell"><header className="mobile-top"><button className="icon-btn" aria-label="Open menu" onClick={() => setMobile(!mobile)}>{mobile ? <X size={22}/> : <Menu size={22}/>}</button><Brand /><button className="icon-btn" aria-label="New conversation" onClick={() => resetChat()}><Plus size={22}/></button></header>{mobile && <div className="sidebar-overlay" onClick={() => setMobile(false)}/>}<aside className={`sidebar ${mobile ? 'mobile-open' : ''}`}>{side}</aside><div className="main-content">{blockingError ? <div className="notice error top-notice" role="alert">{messageOf(blockingError)} <button className="text-link" onClick={() => void refresh()}>Retry</button></div> : null}{view === 'documents' ? <Documents loading={docs.isPending} docs={documents} session={session} refresh={refresh} onChat={ids => resetChat(ids)} onPreview={document => setSelection({ type: 'document', document })} onChange={changed}/> : chatId && !chat.data && !busy ? <section className="loading"><p>{chat.error ? messageOf(chat.error) : <><LoaderCircle className="spin" size={18}/> Loading conversation…</>}</p>{chat.error && <button className="secondary" onClick={() => void chat.refetch()}>Retry</button>}</section> : <ChatView key={chatId ?? 'new'} name={firstName} chat={chat.data} docs={documents} scope={scope} setScope={setScope} onAsk={q => void ask(q)} onLibrary={() => {setView('documents');setSelection(null);}} onSource={(m,citationId) => setSelection({type:'answer',messageId:m.id,citationId})} busy={busy} otherBusy={otherBusy} onOpenPending={conversations.some(c=>c.id===runs.activeKey)?()=>{const c=conversations.find(c=>c.id===runs.activeKey);if(c)openChat(c);}:undefined} phase={phase} progress={progress.isError?null:progress.data?.stage??null} pending={pendingQuestion} error={visibleError} errorRetry={errorRetry} errorReference={pendingQuestion?errorReference:undefined} errorCapacity={!!pendingQuestion&&errorCapacity} onRetry={() => pending && void ask(pending.question, pending)}/>}</div>{selection && (selection.type==='document'||selectedMessage) && <SourcePanel workspaceId={workspaceId} key={selection.type === 'answer' ? `${selection.messageId}:${selection.citationId??'all'}` : selection.document.id} selection={selection} message={selectedMessage} onClose={() => setSelection(null)}/>}</main>;
+    return <main className="app-shell"><header className="mobile-top"><button className="icon-btn" aria-label="Open menu" onClick={() => setMobile(!mobile)}>{mobile ? <X size={22}/> : <Menu size={22}/>}</button><Brand /><button className="icon-btn" aria-label="New conversation" onClick={() => resetChat()}><Plus size={22}/></button></header>{mobile && <div className="sidebar-overlay" onClick={() => setMobile(false)}/>}<aside className={`sidebar ${mobile ? 'mobile-open' : ''}`}>{side}</aside><div className="main-content">{blockingError ? <div className="notice error top-notice" role="alert">{messageOf(blockingError)} <button className="text-link" onClick={() => void refresh()}>Retry</button></div> : null}{view === 'documents' ? <Documents loading={docs.isPending} docs={documents} session={session} refresh={refresh} onChat={ids => resetChat(ids)} onPreview={document => setSelection({ type: 'document', document })} onChange={changed}/> : chatId && !chat.data && !busy ? <section className="loading"><p>{chat.error ? messageOf(chat.error) : <><LoaderCircle className="spin" size={18}/> Loading conversation…</>}</p>{chat.error && <button className="secondary" onClick={() => void chat.refetch()}>Retry</button>}</section> : <ChatView key={chatId ?? 'new'} name={firstName} chat={chat.data} docs={documents} scope={scope} setScope={setScope} onAsk={q => void ask(q)} onLibrary={() => {setView('documents');setSelection(null);}} onSource={(m,citationId) => setSelection({type:'answer',messageId:m.id,citationId})} busy={busy} otherBusy={otherBusy} onOpenPending={conversations.some(c=>c.id===runs.activeKey)?()=>{const c=conversations.find(c=>c.id===runs.activeKey);if(c)openChat(c);}:undefined} phase={phase} progress={progress.isError?null:progress.data?.stage??null} pending={pendingQuestion} error={visibleError} errorRetry={errorRetry} errorReference={pendingQuestion?errorReference:undefined} errorCapacity={!!pendingQuestion&&errorCapacity} onRetry={() => pending && void ask(pending.question, pending)}/>}</div>{selection && (selection.type==='document'||selectedMessage) && <SourcePanel workspaceId={workspaceId} key={selection.type === 'answer' ? `${selection.messageId}:${selection.citationId??'all'}` : selection.document.id} selection={selection} message={selectedMessage} onClose={() => setSelection(null)}/>}{deleteTarget&&<ConfirmationDialog title="Delete conversation?" description={'“'+deleteTarget.title+'” and its messages will be permanently deleted. Your documents will not be affected.'} confirmLabel="Delete conversation" busy={deleting} error={deleteError} onCancel={()=>setDeleteTarget(null)} onConfirm={()=>void removeChat()}/>}</main>;
 }

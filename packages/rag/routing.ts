@@ -102,7 +102,7 @@ export function guidanceFor(question: string): Answer {
     return { status: 'guidance', claims: [], citations: [], explanation: /^observe|^watch/i.test(question.trim()) ? 'The chat shows its processing status while an answer is being prepared. Ask a question about your documents to test it.' : 'Click an answer or its Answer details button to inspect the supporting evidence in the right-hand panel.' };
 }
 export function clarifyDocument(): Answer {
-    return { status: 'clarification_required', claims: [], citations: [], explanation: 'Which document do you mean? Mention its file name, or start a chat with only that document selected.' };
+    return { status: 'clarification_required', clarificationKind:'document', claims: [], citations: [], explanation: 'Which document do you mean? Choose a file or include its name in your question.' };
 }
 /** A reference can only come from the newest eligible turn. Library activity and
  * greetings do not replace the subject. An unsuccessful content turn is a barrier. */

@@ -241,9 +241,9 @@ section.loading { flex: 1; }
 .nav-empty { font-size: 12.5px; color: var(--muted); padding: 4px 10px; line-height: 1.55; }
 .skeleton-list { display: flex; flex-direction: column; gap: 14px; padding: 10px; }
 .recent-row { display: flex; align-items: center; border-radius: var(--r2); min-width: 0; color: var(--muted); }
-.recent-title { display: block; min-width: 0; flex: 1; text-align: left; padding: 0 10px; height: 32px; line-height: 32px; color: inherit; font-size: 13px; }
+.recent-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; text-align: left; padding: 0 10px; height: 32px; line-height: normal; color: inherit; font-size: 13px; }
 .recent-row.selected .recent-title { font-weight: 550; }
-.recent-title span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.recent-title > span { display: block; flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .recent-delete { width: 28px; height: 28px; margin-right: 2px; display: grid; place-items: center; border-radius: var(--r1); color: var(--muted); opacity: 0; }
 .recent-row:hover .recent-delete, .recent-delete:focus-visible { opacity: 1; }
 .recent-delete:hover { background: var(--danger-tint); color: var(--danger); }
@@ -558,4 +558,8 @@ section.loading { flex: 1; }
   ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .01ms !important; }
 }
 
-.recent-title .recent-pending { flex-shrink:0; margin-left:auto; color:var(--pine); }
+.recent-title .recent-pending { display:block; flex:none; width:13px; height:13px; color:var(--pine); }
+.app-dialog { position:fixed; inset:0; margin:auto; border:0; max-width:calc(100% - 40px); max-height:calc(100dvh - 40px); overflow:auto; color:var(--text); }
+.app-dialog::backdrop { background:var(--overlay); }
+.dialog-error { margin:0 0 14px; overflow-wrap:anywhere; }
+.app-dialog p { overflow-wrap:anywhere; }

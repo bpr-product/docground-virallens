@@ -1,5 +1,6 @@
 import type { Answer } from '../core/contracts.ts';
 import { AppError } from '../core/errors.ts';
+import { trace } from '../core/trace.ts';
 import { guidanceFor, routeQuestion, isCapabilityQuestion, type DocumentContext, type HistoryTurn, type Route } from './routing.ts';
 import { libraryOperations,libraryMetrics,libraryFilters,libraryOrders,decodeAdditionalLibraryQueries,catalogTaskKey,type LibraryQuery } from './library-query.ts';
 
@@ -131,6 +132,77 @@ export function validateIntentReview(plan:IntentPlan,review:IntentReview):void{
     if(review.verdict!=='accept'||review.domain!==intentDomain(plan))
         throw new AppError(503,'AI_INVALID_RESPONSE','The operation does not match the current request. '+(review.feedback||'Re-evaluate the requested data domain and subject.'),true);
     validateCatalogCoverage(plan,review.catalogRequirements);
+}
+/** The provider transports a flat object for cross-model compatibility, but
+ * the executor consumes a discriminated operation. Inactive slots cannot
+ * cause rejection or affect retrieval. Active fields remain strictly checked. */
+export function canonicalIntent(raw:IntentPlan):IntentPlan{
+    const plan={...raw};
+    if(plan.intent!=='library_query'){
+        plan.libraryOperation='list';plan.libraryMetric='name';plan.libraryFilter='all';plan.libraryOrder='asc';plan.libraryLimit=0;plan.libraryExtra='';
+    }
+    if(plan.intent!=='content'&&plan.intent!=='library_query')plan.query='';
+    if(plan.intent!=='recall'&&plan.intent!=='library_query')plan.quote='';
+    if(plan.intent!=='social'&&plan.intent!=='clarify')plan.reply='';
+    if(plan.reference==='independent'&&plan.intent!=='recall'&&plan.intent!=='provenance')plan.turn=0;
+    return plan;
+}
+type PlanningProvider={
+    plan:(feedback:string,attempt:number)=>Promise<IntentPlan>;
+    review:(plan:IntentPlan,attempt:number)=>Promise<IntentReview>;
+};
+const invalidPlan=(error:unknown):error is AppError=>error instanceof AppError&&error.code==='AI_INVALID_RESPONSE';
+/** Evidence-producing operations are judged against evidence, not against a
+ * second speculative catalog classifier. Content still requires authorized
+ * scope resolution, exact quotations, and independent claim verification.
+ * Non-evidence operations and content-filtered file selection require the
+ * independent operation review before execution. Ambiguity is a normal
+ * conversational outcome; transport/schema/provider outages remain errors. */
+export async function resolveIntentPlan(input:IntentInput,provider:PlanningProvider):Promise<IntentPlan>{
+    let feedback='';
+    const domains=new Set<IntentDomain>();
+    let invalidReference=false;
+    const clarification=(raw:IntentPlan):IntentPlan=>{
+        const mixed=domains.has('catalog')&&domains.has('document');
+        const reply=mixed?'Are you asking for information inside your PDFs, or details about the uploaded files themselves?':
+            invalidReference?'Which document or earlier answer do you mean? Include its name or the detail you want to revisit.':
+            'Could you clarify what you want to find or do with your documents? I want to make sure I use the right information.';
+        trace('ask.intent_clarification',{domains:[...domains],invalidReference});
+        return canonicalIntent({...raw,intent:'clarify',reference:'independent',mode:'direct',turn:0,reply});
+    };
+    for(let attempt=1;attempt<=2;attempt++){
+        let raw:IntentPlan;
+        try{raw=await provider.plan(feedback,attempt);}
+        catch(error){if(!invalidPlan(error)||attempt===2)throw error;feedback='Return the required operation schema with valid fields.';continue;}
+        domains.add(intentDomain(raw));
+        let plan:IntentPlan;
+        try{plan=validateIntent(canonicalIntent(raw),input);}
+        catch(error){
+            if(!invalidPlan(error))throw error;
+            feedback=error.message.slice(0,600);
+            invalidReference ||= raw.reference!=='independent'&&raw.turn>input.turns.length;
+            trace('ask.intent_contract_rejected',{attempt,domain:intentDomain(raw)});
+            if(attempt===2)return clarification(raw);
+            continue;
+        }
+        const domain=intentDomain(plan);
+        if(plan.intent==='content'){
+            trace('ask.intent_evidence_route',{attempt,reference:plan.reference,mode:plan.mode});
+            return plan;
+        }
+        let review:IntentReview;
+        try{review=await provider.review(plan,attempt);}
+        catch(error){if(!invalidPlan(error)||attempt===2)throw error;feedback='Return the required review schema.';continue;}
+        domains.add(review.domain);
+        trace('ask.intent_reviewed',{attempt,proposedDomain:domain,reviewedDomain:review.domain,verdict:review.verdict});
+        try{validateIntentReview(plan,review);return plan;}
+        catch(error){
+            if(!invalidPlan(error))throw error;
+            feedback=error.message.slice(0,600);
+            if(attempt===2)return clarification(plan);
+        }
+    }
+    throw new AppError(503,'AI_INVALID_RESPONSE','No valid operation was returned.',true);
 }
 export function routeFromIntent(plan: IntentPlan): Route {
     switch(plan.intent){
