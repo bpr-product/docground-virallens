@@ -21,7 +21,7 @@ export function sourceStrings(value:unknown,max:number):string[]|undefined{
  * document IDs or invented predicates are accepted from the model. */
 export function decodeTableSelection(value:unknown,tables:TableDescriptor[]):string[]{
     const obj=record(value);
-    if(!obj||Object.keys(obj).length!==tables.length||tables.some(t=>!Object.hasOwn(obj,t.key)||!['include','exclude'].includes(String(obj[t.key]))))
+    if(!obj||Object.keys(obj).length!==tables.length||tables.some(t=>!Object.hasOwn(obj,t.key)||(obj[t.key]!=='include'&&obj[t.key]!=='exclude')))
         throw new AppError(503,'AI_INVALID_RESPONSE','Invalid table selection response.',true);
     return tables.filter(t=>obj[t.key]==='include').map(t=>t.key);
 }

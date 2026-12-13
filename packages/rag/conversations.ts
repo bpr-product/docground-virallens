@@ -20,7 +20,6 @@ import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
 import {enumerationRequest,explicitEnumeration} from './query-operations.ts';
 import {tableAnswer,tablePolicy} from './structured-tables.ts';
-import {citationWindows} from './draft-protocol.ts';
 import { documentSearchTopic,literalDocumentMatches,continuationTopic } from './document-search.ts';
 import { extractionWarnings } from '../documents/health.ts';
 import { InFlightAnswers } from './in-flight.ts';
@@ -281,7 +280,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             dependencies=[...new Set(retrieved.map(e=>e.versionId))];
             trace('rag.evidence_budget',{retrieved:retrieved.length,retained:evidence.length,retainedCharacters:evidence.reduce((n,e)=>n+e.content.length,0),retainedDocuments:new Set(evidence.map(e=>e.documentId)).size});
             checkDeadline();
-            if(route.kind==='discovery')answer=await discover(route.topic,citationWindows(screenEvidence(evidence).evidence),start.ready,{propose:selectDocumentEvidence,confirm:confirmDocumentEvidence,verify:verifyClaims});
+            if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:selectDocumentEvidence,confirm:confirmDocumentEvidence,verify:verifyClaims});
             else{
                 const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:priorTopic||directSummary?'overview':plan?.mode,originalQuestion:question,previous:start.turn,resolved:directContent||!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
                 answer=result.answer;

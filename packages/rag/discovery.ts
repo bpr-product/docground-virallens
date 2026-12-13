@@ -2,6 +2,7 @@ import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { AppError } from '../core/errors.ts';
+import {citationWindows} from './draft-protocol.ts';
 export type DiscoveryMatch={evidenceId:string;quote:string;reason?:string};
 export type DiscoveryGroup={key:string;evidence:Evidence[]};
 /** Every sampled document receives a server-owned response key. An optional
@@ -39,7 +40,7 @@ type Provider = { propose: (topic: string, evidence: Evidence[]) => Promise<Disc
 /** Count distinct verified documents on the server. Never turn a sample into an exact total. */
 export async function discover(topic: string, retrieved: Evidence[], searchable: number, provider: Provider): Promise<Answer> {
     const screened = screenEvidence(retrieved);
-    const evidence = screened.evidence;
+    const evidence = provider.confirm?citationWindows(screened.evidence):screened.evidence;
     const examined = new Set(evidence.map(e => e.documentId)).size;
     const coverage = `Examined candidate excerpts from ${examined} of ${searchable} searchable documents. This is a relevance search, not an exhaustive classification or exact library count.`;
     const none = (reason: string): Answer => ({ status: 'insufficient_evidence', claims: [], citations: [], explanation: `${reason} ${coverage}` });

@@ -122,7 +122,7 @@ export async function draftAnswer(question:string,evidence:Evidence[],reason?:Dr
     const slots=isSingleFactQuestion(question)?4:draftSlotCount(question);
     const schema=z.strictObject({
         status:z.enum(['answered','insufficient_evidence','conflicting_evidence','clarification_required']),
-        ...Object.fromEntries(Array.from({length:slots},(_,i)=>['claim_'+(i+1),z.string()]))
+        ...Object.fromEntries(Array.from({length:slots},(_,i)=>['claim_'+(i+1),z.string().default('')]))
     });
     const prompt=JSON.stringify({question,evidence:evidencePacket(evidence),...(repair?.accepted.length?{alreadyVerifiedClaims:repair.accepted}:{}),...(reason?{repairReason:reason}:{})});
     const instruction=SYSTEM+' Fill up to '+slots+' claim slots, starting at claim_1. '+(reason?'The earlier response did not satisfy the source/coverage contract. Supply independently cited claims for the missing or rejected portions. If alreadyVerifiedClaims are supplied, do not repeat them unless needed to clarify a source conflict. Never treat those claims as source evidence.':'');

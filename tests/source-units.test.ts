@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {answerLimits,type AnswerDraft} from '../packages/core/contracts.ts';
+import {answerLimits,type Answer,type Citation} from '../packages/core/contracts.ts';
 import {tableBlocks,buildChunks} from '../packages/documents/content.ts';
 import {tableAnswer,decodeTableSelection,matchingSelections,type TableDescriptor,type TableRow} from '../packages/rag/structured-tables.ts';
 import {enumerationRequest,terminalDocumentAlias,explicitEnumeration} from '../packages/rag/query-operations.ts';
@@ -41,7 +41,8 @@ for(const domain of [
         const result=tableAnswer([descriptor],rows,true);
         assert.equal(result?.status,'answered');assert.equal(result.claims.length,n);assert.equal(result.citations.length,n);
         for(let i=0;i<n;i++){
-            const claim=result.claims[i]!,citation=result.citations[i]!;
+            const claim:Answer['claims'][number]=result.claims[i]!;
+            const citation:Citation=result.citations[i]!;
             for(const value of data[i]!)assert.ok(claim.text.includes(value));
             assert.equal(citation.chunkId,rows[i]!.chunkId);assert.equal(citation.claimIndex,i);
             assert.equal(citation.versionId,descriptor.versionId);assert.ok(claim.citationIds.includes(citation.id));
