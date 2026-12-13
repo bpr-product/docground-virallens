@@ -18,7 +18,7 @@ export function withIngestionAdmission<T>(workspaceId:string,signal:AbortSignal,
 }
 // The only path from the app/worker into either AI provider. Reservation is
 // committed before the network call. No database transaction spans inference.
-export async function guardedAI<T>(estimate:CallEstimate,fn:(signal:AbortSignal,report:(usage:TokenUsage)=>void)=>Promise<T>,external?:AbortSignal,provider:CallProvider=config.AI_PROVIDER):Promise<T>{
+export async function guardedAI<T>(estimate:CallEstimate,fn:(signal:AbortSignal,report:(usage:TokenUsage)=>void)=>Promise<T>,external?:AbortSignal,provider:CallProvider=config.AI_PROVIDER,options:{waitForWindow?:boolean}={}):Promise<T>{
     const work=takeCall(estimate);
     // Bounded wait outside the DB transaction for our own measured window,
     // never an automatic retry of a rejected external inference.
@@ -27,13 +27,20 @@ export async function guardedAI<T>(estimate:CallEstimate,fn:(signal:AbortSignal,
             checkDeadline();external?.throwIfAborted();
             try{return await reserveCall(provider,work.workspaceId,work.kind,estimate);}
             catch(error){
-                if(!(error instanceof AppError)||error.code!=='AI_PROVIDER_WINDOW'||!error.retryAfterMs||attempt>=2||error.retryAfterMs>61000||Date.now()+error.retryAfterMs+5000>=work.deadline)throw error;
+                if(options.waitForWindow===false||!(error instanceof AppError)||error.code!=='AI_PROVIDER_WINDOW'||!error.retryAfterMs||attempt>=2||error.retryAfterMs>61000||Date.now()+error.retryAfterMs+5000>=work.deadline)throw error;
                 trace('ai.provider_window_wait',{provider,ms:error.retryAfterMs});
                 try{await duringProgress('waiting_capacity',()=>sleep(error.retryAfterMs!,undefined,{signal:work.signal}));}catch{checkDeadline();throw error;}
             }
         }
     };
-    const reservation=await reserve();
+    let reservation:Awaited<ReturnType<typeof reserveCall>>;
+    try{reservation=await reserve();}
+    catch(error){
+        // Request-local accounting counts actual dispatched model work.
+        // The durable provider ledger is never refunded here.
+        work.calls--;work.input-=estimate.input;work.output-=estimate.output;
+        throw error;
+    }
     let usage:TokenUsage|undefined;
     let code:string|null=null;
     let retryAfterMs:number|undefined;

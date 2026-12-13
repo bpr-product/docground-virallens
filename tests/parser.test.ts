@@ -193,3 +193,16 @@ test('native engineering matrices preserve numeric headings, associated units an
     assert.ok(parsed.blocks.filter(b=>b.kind==='text').some(b=>b.text==='24'));
     assert.ok(parsed.blocks.filter(b=>b.kind==='text').some(b=>b.text==='7'));
 });
+
+
+test('hosted acceptance fixture is a readable native multipage PDF with real rate rows',async()=>{
+    const {reviewerPdf}=await import('../scripts/reviewer-fixture.mjs');
+    const parsed=await parseLocalPdf(reviewerPdf(1760));
+    assert.equal(parsed.pageCount,2);
+    const chunks=buildChunks(parsed);
+    assert.ok(chunks.some(c=>c.pageNumber===1&&c.kind==='table'&&c.text.includes('PX-741')&&c.text.includes('1760')&&c.text.includes('Piece')));
+    assert.ok(chunks.some(c=>c.pageNumber===2&&c.text.includes('220 cm')));
+    const other=await parseLocalPdf(reviewerPdf(0,'other'));
+    assert.equal(other.pageCount,1);
+    assert.ok(buildChunks(other).some(c=>c.text.includes('90 days')));
+});

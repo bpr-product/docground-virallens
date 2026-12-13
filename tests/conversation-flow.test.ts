@@ -265,7 +265,7 @@ test('document selection is one operation with an optional explicit content pred
     const contentInput=intentInput('How many reports concern roof geometry?',docs,[]);
     const contentPlan=semanticPlan({intent:'library_query',libraryOperation:'count',quote:'roof geometry'});
     assert.deepEqual(routeFromIntent(validateIntent(contentPlan,contentInput)),{kind:'discovery',topic:'roof geometry'});
-    assert.equal(initialRoute('Which documents are related to roof geometry?').kind,'content');
+    assert.deepEqual(initialRoute('Which documents are related to roof geometry?'),{kind:'discovery',topic:'roof geometry'});
     assert.equal(initialRoute('How many partially searchable documents do I have?').kind,'content');
     assert.throws(()=>validateIntent({...inventoryPlan,query:'our documents'},contentInput),/optional content predicate/);
     assert.throws(()=>validateIntent({...contentPlan,quote:'financial results'},contentInput),/exact span/);
@@ -438,7 +438,7 @@ test('natural file-level questions separate operation from the authorized docume
     assert.equal(resolveDocument('When did I upload Missing.pdf?',[handbook],[],null),undefined);
     assert.equal(resolveDocument('When did I upload northdridge pdf ?',scopeDocs,[],['catalog']),undefined);
     assert.equal(resolveDocument('When did I upload Northbridge PDF?',[handbook,{...handbook,id:'north2',name:'Northbridge_Inventory.pdf'}],[],null),undefined);
-    for(const q of ['When did I upload this and what does the report contain?','How many pages does the warranty section have?','When was this report created?','When did I upload the report and what is its effective date?','When did I upload all documents?','Which documents are related to roof geometry?'])assert.equal(initialRoute(q).kind,'content',q);
+    for(const q of ['When did I upload this and what does the report contain?','How many pages does the warranty section have?','When was this report created?','When did I upload the report and what is its effective date?','When did I upload all documents?'])assert.equal(initialRoute(q).kind,'content',q);
 });
 
 test('catalog-to-content conversation resolves file pronouns without reusing failed turns as evidence',()=>{
@@ -465,4 +465,14 @@ test('catalog-to-content conversation resolves file pronouns without reusing fai
     const upload=metadataAnswer('uploaded',[handbook],handbook.id);
     assert.equal(upload.metadataSources?.[0]?.value,'2026-12-12T18:22:23.436Z');
     assert.equal(upload.citations.length,0);
+});
+
+
+test('topical file searches retain their content predicate even with misspelled relation operators',()=>{
+    assert.deepEqual(initialRoute('Do we have any documents realted to property mesauremnts ?'),{kind:'discovery',topic:'property mesauremnts'});
+    assert.deepEqual(initialRoute('Show me reports regarding electrical equipment'),{kind:'discovery',topic:'electrical equipment'});
+    assert.deepEqual(initialRoute('Which files are related to warranty claims?'),{kind:'discovery',topic:'warranty claims'});
+    assert.equal(initialRoute('Which files are related to warranty claims and what are the deadlines?').kind,'content');
+    assert.equal(initialRoute('Which files are related to the previous answer?').kind,'content');
+    assert.equal(initialRoute('How many partially searchable documents do I have?').kind,'content');
 });

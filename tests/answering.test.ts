@@ -246,3 +246,40 @@ test('evidence-first search normalizes compound identifiers and keeps catalog an
     assert.equal(libraryWideQuestion('Summarize all uploaded documents'),true);
     assert.match(lexicalQuery('Give me the entire roof measurements'),/area/);
 });
+
+
+test('ranked evidence rewards topic coverage without discarding any competing source',async()=>{
+    const {rankRelevantEvidence,evidencePacket}=await import('../packages/rag/evidence-ranking.ts');
+    const {boundEvidence}=await import('../packages/rag/cache-keys.ts');
+    const rows:Evidence[]=[
+        {...evidence[0]!,id:'E1',documentId:'catalog',versionId:'cat',documentName:'Parts.pdf',content:'Roofing sheet product dimensions and listed prices.'},
+        {...evidence[0]!,id:'E2',documentId:'roof',versionId:'roof-v',documentName:'Inspection.pdf',content:'Roof measurements: total area 4,479 sq ft, facets 17, pitch 10/12.'},
+        {...evidence[0]!,id:'E3',documentId:'other',versionId:'other-v',documentName:'Operations.pdf',content:'Stock summary, price and delivery requirements.'},
+        {...evidence[0]!,id:'E4',documentId:'roof',versionId:'roof-v',documentName:'Inspection.pdf',content:'Roof measurements: ridge length 151 ft and hips 5 ft.'},
+        {...evidence[0]!,id:'E5',documentId:'roof',versionId:'roof-v',documentName:'Inspection.pdf',content:'5'}
+    ];
+    const ranked=rankRelevantEvidence('Give me the entire roof measurement summary',rows);
+    assert.deepEqual(ranked.slice(0,2).map(e=>e.id),['E2','E4']);
+    assert.equal(ranked.length,rows.length);
+    assert.deepEqual(new Set(ranked.map(e=>e.id)),new Set(rows.map(e=>e.id)));
+    const packet=evidencePacket(ranked);
+    assert.equal(packet.documents.length,3);
+    assert.deepEqual(packet.passages.map(p=>p.text),ranked.map(e=>e.content));
+    assert.equal(packet.passages[0]?.document,packet.passages[1]?.document);
+    assert.ok(boundEvidence(ranked,300).every(e=>rows.some(row=>row===e)));
+});
+test('detailed answers use the same claim ceiling in citation validation and independent review',async()=>{
+    const {answerLimits}=await import('../packages/core/contracts.ts');
+    const {reviewWithVerdicts}=await import('../packages/rag/review.ts');
+    const values=Array.from({length:15},(_,i)=>'Parameter '+(i+1)+' = '+(100+i)+' mm');
+    const source:Evidence={...evidence[0]!,content:values.join('\n')};
+    const draft:AnswerDraft={status:'answered',claims:values.map(text=>({text,supports:[{evidenceId:source.id,quote:text}]})),explanation:''};
+    let drafts=0,reviews=0;
+    const result=await answerFromEvidence('Give me the complete dimensions',[source],{
+        draft:async()=>{drafts++;return draft;},verify:async()=>{throw Error('use independent verdicts');},
+        review:async(d,e,q)=>reviewWithVerdicts(d,e,q,async input=>{reviews++;return Object.fromEntries(input.claims.map(c=>[c.verdictKey,'supported']));})
+    });
+    assert.equal(drafts,1);assert.equal(reviews,1);assert.equal(result.answer.claims.length,15);assert.equal(result.answer.citations.length,15);
+    const excess={...draft,claims:Array.from({length:answerLimits.claims+1},()=>draft.claims[0]!)};
+    assert.equal((await answerFromEvidence('Give me the complete dimensions',[source],{draft:async()=>excess,verify:async()=>{throw Error('oversized response cannot be verified')}})).answer.status,'insufficient_evidence');
+});

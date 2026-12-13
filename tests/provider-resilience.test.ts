@@ -60,3 +60,20 @@ test('generation preference and embedding identity are independent and model dim
     assert.equal(independent.generation,baseline.generation);
     assert.equal(selectedModels('openai','cloudflare').generation,'gpt-4.1-mini');
 });
+
+
+test('provider admission uses available capacity before entering a local token wait',async()=>{
+    const calls:string[]=[];
+    const busy={provider:'groq' as const,run:async(wait?:boolean)=>{calls.push('groq:'+wait);if(!wait)throw new AppError(503,'AI_PROVIDER_WINDOW','local capacity',true,40000);return 'queued generation';}};
+    const available={provider:'cloudflare' as const,run:async(wait?:boolean)=>{calls.push('cloudflare:'+wait);return 'available generation';}};
+    const result=await generateWithAvailability([busy,available],'groq');
+    assert.equal(result.provider,'cloudflare');assert.deepEqual(calls,['groq:false','cloudflare:false']);
+    calls.length=0;
+    const closed={...available,run:async(wait?:boolean)=>{calls.push('cloudflare:'+wait);throw new AppError(503,'AI_CIRCUIT_OPEN','closed',true);}};
+    const deferred=await generateWithAvailability([busy,closed],'groq');
+    assert.equal(deferred.provider,'groq');assert.deepEqual(calls,['groq:false','cloudflare:false','groq:true']);
+    calls.length=0;
+    const malformed={...available,run:async()=>{throw new AppError(503,'AI_INVALID_RESPONSE','invalid',true);}};
+    await assert.rejects(generateWithAvailability([busy,malformed],'groq'),{code:'AI_INVALID_RESPONSE'});
+    assert.deepEqual(calls,['groq:false']);
+});

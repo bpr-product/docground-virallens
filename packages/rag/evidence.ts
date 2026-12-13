@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { trace } from '../core/trace.ts';
 import { unsupportedCorpusAbsence } from './input-guards.ts';
+import { answerLimits } from '../core/contracts.ts';
 import type { Answer, AnswerDraft, Citation } from '../core/contracts.ts';
 export type Evidence = {
     id: string;
@@ -46,7 +47,7 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
         return abstain();
     if (draft.status === 'clarification_required')
         return { status: 'clarification_required', claims: [], citations: [], explanation: 'Please make your question more specific or identify the document you mean.' };
-    if (!draft.claims.length || draft.claims.length > 12) { trace('answer.citation_rejected', { reason: 'claim_count', count: draft.claims.length }); return abstain(); }
+    if (!draft.claims.length || draft.claims.length > answerLimits.claims) { trace('answer.citation_rejected', { reason: 'claim_count', count: draft.claims.length }); return abstain(); }
     const map = new Map(evidence.map(e => [e.id, e]));
     const claims: Answer['claims'] = [];
     const citations: Citation[] = [];
@@ -55,12 +56,12 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
         // inference that nothing exists in the sampled library. Require the
         // whole negative sentence verbatim for this narrow exception.
         if (unsupportedCorpusAbsence(claim.text) && !(/^(?:this|the) (?:report|document|statement)\b/i.test(claim.text.trim()) && !/\b(?:provided|retrieved|available|all|any|current|your|uploaded|library|excerpts|passages)\b/i.test(claim.text) && claim.supports.some(s=>normalized(s.quote).includes(normalized(claim.text))))) { trace('answer.citation_rejected',{reason:'unproven_corpus_absence',claimIndex}); return abstain(); }
-        if (!claim.text.trim() || claim.text.length > 2200 || !claim.supports.length || claim.supports.length > 6) { trace('answer.citation_rejected', { reason: 'invalid_claim_shape', claimIndex, textLength: claim.text.length, supportCount: claim.supports.length }); return abstain(); }
+        if (!claim.text.trim() || claim.text.length > answerLimits.claimChars || !claim.supports.length || claim.supports.length > answerLimits.supports) { trace('answer.citation_rejected', { reason: 'invalid_claim_shape', claimIndex, textLength: claim.text.length, supportCount: claim.supports.length }); return abstain(); }
         const citationIds: string[] = [];
         for (const support of claim.supports) {
             const source = map.get(support.evidenceId);
             const quote = normalized(support.quote);
-            if (!source || quote.length < 5 || quote.length > 1200 || !normalized(source.content).includes(quote)) { trace('answer.citation_rejected', { reason: !source ? 'unknown_evidence_id' : quote.length < 5 || quote.length > 1200 ? 'quote_length' : 'quote_not_in_source', claimIndex, evidenceId: source?.id }); return abstain(); }
+            if (!source || quote.length < 5 || quote.length > answerLimits.quoteChars || !normalized(source.content).includes(quote)) { trace('answer.citation_rejected', { reason: !source ? 'unknown_evidence_id' : quote.length < 5 || quote.length > answerLimits.quoteChars ? 'quote_length' : 'quote_not_in_source', claimIndex, evidenceId: source?.id }); return abstain(); }
             const id = randomUUID();
             citations.push({ id, chunkId: source.chunkId, documentId: source.documentId, versionId: source.versionId, documentName: source.documentName, pageNumber: source.pageNumber, quote, claimIndex, ...(source.extractionMethod ? { extractionMethod: source.extractionMethod } : {}) });
             citationIds.push(id);
@@ -98,7 +99,7 @@ export function selectEvidence(rows: Omit<Evidence, 'id'>[], budget: number): Ev
     seen.add(key);
     result.push({ ...row, id: `E${result.length + 1}` });
 } return result; }
-export function lexicalQuery(question: string) { const stop = new Set(['what', 'which', 'the', 'is', 'are', 'a', 'an', 'in', 'on', 'of', 'to', 'and', 'or', 'for', 'my', 'me', 'how', 'does', 'do', 'can', 'i', 'it', 'with', 'would', 'could', 'will', 'please', 'give', 'tell', 'entire', 'happen', 'happens']); const words = [...new Set((question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => !stop.has(w)))]; const related=/\b(?:measurements?|dimensions?)\b/i.test(question)?['length','width','height','area','perimeter','volume','total','dimensions']:[]; return [...new Set([...words,...related])].slice(0, 24).join(' OR '); }
+export function lexicalQuery(question: string) { const stop = new Set(['what', 'which', 'the', 'is', 'are', 'a', 'an', 'in', 'on', 'of', 'to', 'and', 'or', 'for', 'my', 'me', 'how', 'does', 'do', 'can', 'i', 'it', 'with', 'would', 'could', 'will', 'please', 'give', 'tell', 'entire', 'happen', 'happens', 'summary', 'summarize', 'summarise', 'overview', 'complete', 'full', 'key', 'points', 'main', 'details', 'detailed', 'information']); const words = [...new Set((question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => !stop.has(w)))]; const related=/\b(?:measurements?|dimensions?)\b/i.test(question)?['length','width','height','area','perimeter','volume','total','dimensions']:[]; return [...new Set([...words,...related])].slice(0, 24).join(' OR '); }
 
 /** Protect high-ranking direct hits from being displaced by neighbor expansion. */
 export function prioritizeHits<T extends { id: string; versionId: string; ordinal: number }>(ranked: T[], neighbors: T[], seedCount = 8): T[] {

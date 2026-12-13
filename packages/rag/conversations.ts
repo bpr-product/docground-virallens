@@ -236,9 +236,10 @@ async function answerQuestion(userId: string, id: string, question: string, requ
                 await conversation(tx,id);
                 return route.kind==='discovery'?retrieveDiscovery(tx,ws,start.effectiveScope,query,embedding):retrieve(tx,ws,start.effectiveScope,query,embedding,question,start.ready,context.pinnedChunkIds,plannedMode);
             });
-            const evidence=boundEvidence(retrieved,groqBackupEnabled?aiPolicy.groqEvidenceTokens:aiPolicy.evidenceTokens);
+            const broad=route.kind==='discovery'||!!plannedMode||!!coverageMode(question,start.ready);
+            const evidence=boundEvidence(retrieved,groqBackupEnabled?(broad?aiPolicy.groqEvidenceTokens:Math.min(1900,aiPolicy.groqEvidenceTokens)):aiPolicy.evidenceTokens);
             dependencies=[...new Set(retrieved.map(e=>e.versionId))];
-            trace('rag.evidence_budget',{retrieved:retrieved.length,retained:evidence.length});
+            trace('rag.evidence_budget',{retrieved:retrieved.length,retained:evidence.length,retainedCharacters:evidence.reduce((n,e)=>n+e.content.length,0),retainedDocuments:new Set(evidence.map(e=>e.documentId)).size});
             checkDeadline();
             if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:proposeDocumentMatches,verify:verifyClaims,review:reviewClaims});
             else{

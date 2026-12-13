@@ -1,3 +1,4 @@
+import { answerLimits } from '../core/contracts.ts';
 import type { AnswerDraft } from '../core/contracts.ts';
 import type { Evidence } from './evidence.ts';
 import { AppError } from '../core/errors.ts';
@@ -12,7 +13,7 @@ export type ReviewInput = {
 };
 type Request = (input: ReviewInput) => Promise<unknown>;
 const key = (index: number) => `claim_${index + 1}`;
-const maxClaims = 12;
+const maxClaims = answerLimits.claims;
 const maxIndividualFallback = 3;
 
 /** No implicit approval, positional guesses, or coercion of model output. */

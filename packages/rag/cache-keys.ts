@@ -3,9 +3,10 @@ import type { Answer } from '../core/contracts.ts';
 import type { Evidence } from './evidence.ts';
 import { aiPolicy, estimateTokens } from '../core/ai-budget.ts';
 import { isFollowup } from './routing.ts';
+import { evidencePacket } from './evidence-ranking.ts';
 
 // Bump whenever prompt, retrieval, verification or interpretation changes.
-export const answerCacheVersion = 'grounded-v13-independent-retrieval-2026-12-13';
+export const answerCacheVersion = 'grounded-v14-ranked-evidence-2026-12-13';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type CacheDocument = {id:string; status:string; active_version_id:string|null; name:string; embedding_model:string|null};
 export type CacheKeys = { exact:string; semantic:string|null };
@@ -45,11 +46,10 @@ export function validVector(vector:unknown,dimensions:number):vector is number[]
 // Keep source rows whole (especially tables) and preserve original order. The
 // final provider call checks the full serialized request including its schema.
 export function boundEvidence(evidence:Evidence[],limit:number=aiPolicy.evidenceTokens):Evidence[]{
-    let used=0;const result:Evidence[]=[];
+    const result:Evidence[]=[];
     for(const e of evidence){
-        const cost=estimateTokens(JSON.stringify({id:e.id,documentName:e.documentName,pageNumber:e.pageNumber,content:e.content,kind:e.kind,extractionMethod:e.extractionMethod}));
-        if(used+cost>limit)continue;
-        used+=cost;result.push(e);
+        if(estimateTokens(JSON.stringify(evidencePacket([...result,e])))>limit)continue;
+        result.push(e);
     }
     return result;
 }
