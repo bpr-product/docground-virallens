@@ -2,6 +2,7 @@ import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { AppError } from '../core/errors.ts';
+import {citationWindows} from './draft-protocol.ts';
 export type DiscoveryMatch={evidenceId:string;quote:string;reason?:string};
 export type DiscoveryGroup={key:string;evidence:Evidence[]};
 /** Every sampled document receives a server-owned response key. An optional
@@ -35,16 +36,44 @@ export function decodeDiscoverySelections(value:unknown,groups:DiscoveryGroup[])
     }
     return result;
 }
-type Provider = { propose: (topic: string, evidence: Evidence[]) => Promise<DiscoveryMatch[]>; verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>; review?: (draft: AnswerDraft,evidence: Evidence[],question: string)=>Promise<boolean[]> };
+type Provider = { propose: (topic: string, evidence: Evidence[]) => Promise<DiscoveryMatch[]>; verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>; review?: (draft: AnswerDraft,evidence: Evidence[],question: string)=>Promise<boolean[]>; confirm?:(topic:string,evidence:Evidence[])=>Promise<DiscoveryMatch[]> };
 /** Count distinct verified documents on the server. Never turn a sample into an exact total. */
 export async function discover(topic: string, retrieved: Evidence[], searchable: number, provider: Provider): Promise<Answer> {
     const screened = screenEvidence(retrieved);
-    const evidence = screened.evidence;
+    const evidence = provider.confirm?citationWindows(screened.evidence):screened.evidence;
     const examined = new Set(evidence.map(e => e.documentId)).size;
     const coverage = `Examined candidate excerpts from ${examined} of ${searchable} searchable documents. This is a relevance search, not an exhaustive classification or exact library count.`;
     const none = (reason: string): Answer => ({ status: 'insufficient_evidence', claims: [], citations: [], explanation: `${reason} ${coverage}` });
     if (!evidence.length) return none(screened.flagged ? 'No usable factual excerpts remained after screening model-directed instructions.' : 'No candidate documents were available.');
     const matches = await traced('discovery.propose', { examined, topic: traceContent(topic) }, () => provider.propose(topic, evidence));
+    if(provider.confirm){
+        // Independent relevance selection considers all excerpts of each
+        // proposed document. It can choose stronger original evidence, but
+        // cannot approve a document outside the first candidate set.
+        const proposedIds=new Set(matches.filter(m=>normal(m.quote).length>=16&&evidence.some(e=>e.id===m.evidenceId&&normal(e.content).includes(normal(m.quote)))).map(m=>evidence.find(e=>e.id===m.evidenceId)!.documentId));
+        if(!proposedIds.size)return none('No matching documents could be verified from the sampled excerpts.');
+        const candidates=evidence.filter(e=>proposedIds.has(e.documentId));
+        const confirmed=await traced('discovery.confirm',{proposed:proposedIds.size},()=>provider.confirm!(topic,candidates));
+        const seen=new Set<string>(),claims:AnswerDraft['claims']=[];
+        for(const match of confirmed){
+            const e=candidates.find(row=>row.id===match.evidenceId);
+            if(!e||seen.has(e.documentId)||normal(match.quote).length<16)continue;
+            const claim={text:e.documentName+' contains information relevant to '+topic+'.',supports:[{evidenceId:e.id,quote:match.quote}]};
+            if(!validateDraft({status:'answered',claims:[claim],explanation:''},candidates).claims.length)continue;
+            seen.add(e.documentId);claims.push(claim);
+        }
+        trace('discovery.independent_selection',{proposed:proposedIds.size,confirmed:seen.size,selectedEvidence:confirmed.map(m=>m.evidenceId)});
+        if(!claims.length)return none('The proposed document matches could not be verified reliably.');
+        const draft:AnswerDraft={status:'answered',claims,explanation:''};
+        const question='Does each cited passage establish substantive relevance to the requested topic '+JSON.stringify(topic)+'? Reject unrelated subject matter, generic shared words, and isolated labels. The filename is only a source label. Judge the exact cited passage, not the previous selection.';
+        const checks=await traced('discovery.verify',{proposed:claims.length},async()=>provider.review?provider.review(draft,candidates,question):(await provider.verify(draft,candidates,question))?claims.map(()=>true):claims.map(()=>false));
+        if(checks.length!==claims.length)return none('The proposed document matches could not be verified reliably.');
+        const verified=claims.filter((_,i)=>checks[i]===true);
+        if(!verified.length)return none('No sampled passages independently established relevance to the requested topic.');
+        const answer=validateDraft({...draft,claims:verified},candidates);
+        if(!answer.claims.length)return none('The proposed document matches could not be verified reliably.');
+        return {...answer,explanation:'Found '+verified.length+' independently verified matching '+(verified.length===1?'document':'documents')+'. '+coverage+(screened.flagged?' '+screenedEvidenceNotice:'')};
+    }
     const seen = new Set<string>();
     const claims: AnswerDraft['claims'] = [];
     for (const match of matches.slice(0, 12)) {

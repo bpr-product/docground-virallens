@@ -1,11 +1,13 @@
 import type { Answer, AnswerDraft } from '../core/contracts.ts';
 import { trace, traceContent, traced } from '../core/trace.ts';
-import { abstain, validateDraft, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
+import { abstain, validateDraft, validateClaimBatch, screenEvidence, screenedEvidenceNotice, type Evidence } from './evidence.ts';
 import { checkExplicitCalculations } from './calculations.ts';
 import { groundedUnitCost, groundedPriceComparison, groundedDirectPrice } from './grounded-cost.ts';
 import type { HistoryTurn } from './routing.ts';
 import type { AnswerMode } from './intent.ts';
 import { AppError } from '../core/errors.ts';
+import {citationWindows} from './draft-protocol.ts';
+import {answerLimits} from '../core/contracts.ts';
 
 /** Only fixed, non-factual greetings bypass document retrieval. */
 export function isGreeting(question: string): boolean {
@@ -26,8 +28,9 @@ export function isSingleFactQuestion(question: string): boolean {
         !/\b(?:and|or|compare|comparison|versus|vs|difference|calculate|total cost|sum|multiply|each|all|both|across|between)\b/i.test(question);
 }
 export type DraftReason = 'missing_evidence' | 'invalid_citations' | 'unsupported_claims';
+export type DraftRepair={accepted:string[]};
 type AnsweringProvider = {
-    draft: (question: string, evidence: Evidence[], reason?: DraftReason) => Promise<AnswerDraft>;
+    draft: (question: string, evidence: Evidence[], reason?: DraftReason,repair?:DraftRepair,originalQuestion?:string) => Promise<AnswerDraft>;
     verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>;
     review?: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean[]>;
 };
@@ -39,7 +42,7 @@ type Outcome = { answer: Answer; stage: string; attempts: number; draftClaims: n
  * At most one new draft after a malformed or unsupported response. */
 export async function answerFromEvidence(question: string, retrieved: Evidence[], provider: AnsweringProvider, context:AnswerContext={}): Promise<Outcome> {
     const screened = screenEvidence(retrieved);
-    const evidence = screened.evidence;
+    let evidence = screened.evidence;
     if (screened.flagged && !evidence.length) return { answer: abstain('The retrieved excerpts contained potential model-directed instructions but no remaining usable factual evidence. Check the original document.'), stage: 'instruction_screen_no_evidence', attempts: 0, draftClaims: 0 };
     if (!evidence.length) return { answer: abstain(), stage: 'no_retrieved_chunks', attempts: 0, draftClaims: 0 };
     const original=context.originalQuestion??question;
@@ -54,6 +57,7 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
             return {answer:{...answer,explanation:[calculated?'Calculated from the cited unit price and your requested quantity.':compared?'Compared equivalent unit prices in the requested documents.':'Directly read from the cited unit-price record.',screened.flagged?screenedEvidenceNotice:''].filter(Boolean).join(' ')},stage:calculated?'deterministic_calculation':compared?'deterministic_comparison':'deterministic_price',attempts:0,draftClaims:answer.claims.length};
         }
     }
+    evidence=citationWindows(evidence);
     let reason: DraftReason | undefined;
     let conflictSeen = false;
     let draftClaims = 0;
@@ -61,7 +65,7 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
     const mayReturnPartial=!context.requiredDocumentIds?.length&&context.mode!=='comparison'&&context.mode!=='calculation'&&(isOverviewQuestion(original)||context.mode==='overview'||context.mode==='analysis'||context.mode==='rephrase')&&!/\b(?:compare|comparison|versus|vs\.?|calculate|sum|total|difference|all|every|exact)\b/i.test(original);
     for (let attempt = 1; attempt <= 2; attempt++) {
         let draft:AnswerDraft;
-        try { draft=await provider.draft(question,evidence,reason); }
+        try { draft=await provider.draft(question,evidence,reason,partial?{accepted:partial.claims.map(c=>c.text)}:undefined,original); }
         catch(error) {
             if(!(error instanceof AppError)||error.code!=='AI_INVALID_RESPONSE')throw error;
             trace('answer.draft_protocol_invalid',{attempt});
@@ -72,8 +76,9 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
         draftClaims = draft.claims.length;
         trace('answer.draft', { attempt, status: draft.status, claims: draft.claims.map((c,i) => ({ index: i, text: traceContent(c.text), supports: c.supports.map(s => ({ evidenceId: /^E\d{1,5}$/.test(s.evidenceId) ? s.evidenceId : 'invalid', quote: traceContent(s.quote) })) })) });
         conflictSeen ||= draft.status === 'conflicting_evidence';
-        const answer = validateDraft(draft, evidence);
-        trace('answer.citation_validation', { attempt, draftClaims, validClaims: answer.claims.length, status: answer.status });
+        const batch=validateClaimBatch(draft,evidence);
+        const answer=batch.answer;
+        trace('answer.citation_validation',{attempt,draftClaims,validClaims:answer.claims.length,rejectedClaims:batch.rejected.length,status:answer.status});
         if (answer.claims.length) {
             // Repair must not silently resolve a previously reported conflict.
             if (!checkExplicitCalculations(original,answer.claims.map(c=>c.text))) {
@@ -87,17 +92,20 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
             } else {
                 // One independent review, not two provider calls. Preserve
                 // verified portions of broad synthesis if repair still fails.
-                const verdicts=await traced('answer.verify',{attempt,claims:draftClaims},async()=>provider.review?provider.review(draft,evidence,question):Array(draftClaims).fill(await provider.verify(draft,evidence,question)) as boolean[]);
-                const complete=verdicts.length===draftClaims&&verdicts.every(v=>v===true);
+                const validCount=batch.draft.claims.length;
+                const verdicts=await traced('answer.verify',{attempt,claims:validCount},async()=>provider.review?provider.review(batch.draft,evidence,question):Array(validCount).fill(await provider.verify(batch.draft,evidence,question)) as boolean[]);
+                const complete=!batch.rejected.length&&verdicts.length===validCount&&verdicts.every(v=>v===true);
                 if(complete){
                     const explanation=[answer.explanation,screened.flagged?screenedEvidenceNotice:'',isOverviewQuestion(original)||context.mode==='overview'?'This overview is limited to the information supported by the retrieved excerpts.':''].filter(Boolean).join(' ');
-                    return {answer:deduplicateClaims({...answer,explanation}),stage:attempt===1?'verified':'verified_after_repair',attempts:attempt,draftClaims};
+                    const result=partial&&mayReturnPartial&&!conflictSeen?mergeVerifiedAnswers(partial,answer):answer;
+                    const note=partial?' Verified portions from both attempts are included; unverified details are not shown.':'';
+                    return {answer:deduplicateClaims({...result,explanation:(explanation+note).trim()}),stage:partial?'verified_partial':attempt===1?'verified':'verified_after_repair',attempts:attempt,draftClaims};
                 }
-                if(mayReturnPartial&&!conflictSeen&&answer.status==='answered'&&verdicts.length===draftClaims){
+                if(mayReturnPartial&&!conflictSeen&&answer.status==='answered'&&verdicts.length===validCount){
                     const subset=reviewedSubset(answer,verdicts);
-                    if(subset.claims.length>(partial?.claims.length??0))partial={...subset,explanation:['I verified the following portions of your request; other details could not be supported by the retrieved evidence.',screened.flagged?screenedEvidenceNotice:''].filter(Boolean).join(' ')};
+                    if(subset.claims.length)partial={...(partial?mergeVerifiedAnswers(partial,subset):subset),explanation:['I verified the following portions of your request; other details could not be supported by the retrieved evidence.',screened.flagged?screenedEvidenceNotice:''].filter(Boolean).join(' ')};
                 }
-                reason='unsupported_claims';
+                reason=batch.rejected.length?'invalid_citations':'unsupported_claims';
             }
         } else if (draft.status === 'clarification_required') {
             if(!context.resolved&&!context.requiredDocumentIds?.length&&!partial)return { answer, stage: 'clarification_required', attempts: attempt, draftClaims };
@@ -143,4 +151,18 @@ export function reviewedSubset(answer:Answer,verdicts:boolean[]):Answer {
         citations.push(...mapped);
     }
     return {...answer,claims,citations};
+}
+
+/** Merge only independently approved claims. Keep bounded response size and
+ * re-map source indices; never infer or rewrite a previously approved fact. */
+function mergeVerifiedAnswers(a:Answer,b:Answer):Answer{
+    const claims=[...a.claims],citations=[...a.citations];
+    for(const [index,claim] of b.claims.entries()){
+        if(claims.length>=answerLimits.claims)break;
+        if(claims.some(c=>c.text.normalize('NFKC').replace(/\s+/g,' ').trim()===claim.text.normalize('NFKC').replace(/\s+/g,' ').trim()))continue;
+        const sources=b.citations.filter(c=>c.claimIndex===index&&claim.citationIds.includes(c.id));
+        if(!sources.length)continue;
+        citations.push(...sources.map(c=>({...c,claimIndex:claims.length})));claims.push(claim);
+    }
+    return {...a,claims,citations};
 }

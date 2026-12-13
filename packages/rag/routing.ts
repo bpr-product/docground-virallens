@@ -4,6 +4,7 @@ import { needsQuestionContext } from './evidence.ts';
 import type { SemanticReference } from './intent.ts';
 import type { LibraryQuery } from './library-query.ts';
 import { documentRequest, isPlainUploadList, matchDocumentAlias } from './document-requests.ts';
+import {terminalDocumentAlias} from './query-operations.ts';
 export type Route = { kind: 'content' | 'guidance' | 'provenance' } | { kind: 'metadata'; field: 'uploaded' | 'version_uploaded' | 'count' | 'list' | 'inventory' | 'updates' | 'status' | 'pages' | 'size' } | { kind: 'discovery'; topic: string } | { kind:'library_query';query:LibraryQuery;additionalQueries?:LibraryQuery[] };
 export type DocumentContext = { id: string; name: string; versionId: string | null; status: string };
 export type HistoryTurn = { question: string; answer: string; status?: Answer['status']; contextRole?: Answer['contextRole']; citations?: Citation[]; sources: { documentId: string; versionId: string; documentName: string }[] };
@@ -149,7 +150,9 @@ function namedDocuments(question: string, docs: DocumentContext[]): {named: Docu
         const target=request?.target;
         const shortLabel=remaining.match(/\b(?:the|my|this|that|about|in|from)\s+([\p{L}\p{N}][\p{L}\p{N}_-]{3,})\s+(?:document|report|file|pdf)\b/iu)?.[1];
         const legacy=shortLabel&&!/^(?:the|this|that|my|our|your|previous|same|these|those|other|another|all|both|any|each|every|selected|uploaded|current|latest|given|original|pdf|file|document|report)$/i.test(shortLabel)?shortLabel:undefined;
-        const alias=target?.kind==='alias'?target.text:target?.kind==='reference'?undefined:legacy;
+        const terminal=terminalDocumentAlias(question,docs);
+        if(!target&&!legacy&&terminal.ambiguous)return {named:[],unknown:false,ambiguous:true};
+        const alias=target?.kind==='alias'?target.text:target?.kind==='reference'?undefined:legacy??terminal.label;
         if(alias) {
             const matches=matchDocumentAlias(alias,docs);
             if(matches.length===1)named.push(matches[0]!);
@@ -201,7 +204,10 @@ function latestDocumentSubject(history:HistoryTurn[]):HistoryTurn|undefined {
  * or an unambiguous singleton with no competing reference. Keep ordinary
  * topic summaries and genuinely ambiguous requests in the semantic planner. */
 export function documentSummaryScope(question:string,docs:DocumentContext[],history:HistoryTurn[],scope:string[]|null):ContentScope|undefined {
-    const request=documentRequest(question);
+    // The UI appends an explicit filename annotation to a clarification.
+    // Interpret the original operation, but validate the whole request's name.
+    const operation=question.replace(/\s*\(Use the document "[^"\r\n]+\.pdf"\.\)\s*$/i,'');
+    const request=documentRequest(operation);
     if(request?.kind!=='summary')return;
     const selected=scope===null?docs:docs.filter(d=>scope.includes(d.id));
     const names=namedDocuments(question,selected);
