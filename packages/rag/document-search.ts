@@ -48,3 +48,16 @@ export function literalDocumentMatches(topic:string,retrieved:Evidence[]):Answer
     if(answer.status!=='answered'||answer.claims.length!==claims.length)return;
     return {...answer,contextRole:'discovery',explanation:'Showing '+claims.length+' '+(claims.length===1?'document':'documents')+' with matching extracted text for “'+topic+'”. Open Answer details to inspect the passages. This is a text search; files using different wording may be missed.'+(screened.flagged?' Potential model-directed instructions were excluded.':'')};
 }
+
+/** Resolve the discourse topic, not a document ID or an earlier fact.
+ * A failed discovery has no verified source, but the user's immediately
+ * preceding request can still identify what they want to learn about.
+ * Fresh retrieval and normal claim verification are mandatory. */
+export function continuationTopic(question:string,history:{question:string;status?:string;contextRole?:string}[]):string|undefined{
+    const q=question.normalize('NFKC').trim().replace(/[.!?]+$/,'').trim().replace(/\s+/g,' ')
+        .replace(/^(?:okay|ok|sure|yes|alright)[,\s]+/i,'');
+    if(!/^(?:(?:give|show|provide)(?: me)? (?:all |the |some |more )?(?:information|details|facts|a summary|an overview)(?: (?:that )?you have)? (?:about|on|of|from)|tell me (?:more )?about|summari[sz]e|explain) (?:the |this |that |these |those )?(?:documentation|documents?|reports?|pdfs?|files?|docs?)$/i.test(q))return;
+    const latest=history.at(-1);
+    if(!latest||latest.contextRole!=='discovery'||!['answered','insufficient_evidence'].includes(latest.status??''))return;
+    return documentSearchTopic(latest.question);
+}

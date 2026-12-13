@@ -476,3 +476,33 @@ test('topical file searches retain their content predicate even with misspelled 
     assert.equal(initialRoute('Which files are related to the previous answer?').kind,'content');
     assert.equal(initialRoute('How many partially searchable documents do I have?').kind,'content');
 });
+
+
+test('library possession grammar covers singular and collective owners without dropping topic constraints',()=>{
+    for(const noun of ['documents','pdfs','files','reports','docs']){
+        for(const owner of ['I','we']){
+            for(const q of ['What are the '+noun+' '+owner+' have?','Which '+noun+' do '+owner+' have?','List the '+noun+' '+owner+' have uploaded.']){
+                assert.deepEqual(initialRoute(q),{kind:'metadata',field:'list'},q);
+            }
+            assert.deepEqual(initialRoute('How many '+noun+' do '+owner+' have?'),{kind:'metadata',field:'count'});
+        }
+        for(const possession of ['my','our']){
+            assert.deepEqual(initialRoute('Show me '+possession+' '+noun),{kind:'metadata',field:'list'});
+        }
+    }
+    assert.equal(initialRoute('Which documents do we have about thermal insulation?').kind==='metadata',false);
+    assert.equal(initialRoute('What are the documents we have and what do they contain?').kind,'content');
+});
+test('a failed topical search can preserve the user topic without establishing a file reference',async()=>{
+    const {continuationTopic}=await import('../packages/rag/document-search.ts');
+    const q='Do we have any documents realted to property mesauremnts ?';
+    const history=[{question:q,status:'insufficient_evidence',contextRole:'discovery'}];
+    for(const next of ['Okay give the information that you have about the documentation','Tell me more about those documents','Show me the details about the reports']){
+        assert.equal(continuationTopic(next,history),'property mesauremnts',next);
+    }
+    assert.equal(continuationTopic('What are the documents we have?',history),undefined);
+    assert.equal(continuationTopic('Give me information about the documentation',[{...history[0]!,status:'invalidated'}]),undefined);
+    assert.equal(continuationTopic('Give me information about the documentation',[...history,{question:'Which other reports are there?',status:'clarification_required'}]),undefined);
+    assert.equal(continuationTopic('Summarize Contract.pdf',history),undefined);
+    assert.equal(continuationTopic('Tell me about the documents and list their upload dates',history),undefined);
+});

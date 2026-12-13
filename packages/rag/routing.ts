@@ -16,10 +16,12 @@ function libraryQuestion(question: string): string {
 export function isCapabilityQuestion(question: string): boolean {
     return /^(?:what (?:can|do) you (?:do|help(?: me)? with)|what (?:are|is) your (?:capabilities|purpose|features)|how (?:can|do) (?:you help me|i use (?:this app|docground))|(?:what is|tell me about) docground|help|how does docground work)(?: please)?$/i.test(libraryQuestion(question));
 }
-const libraryNoun = '(?:documents?|pdfs?|files?|reports?)';
-const ownedLibrary = `(?:my (?:uploaded )?${libraryNoun}|(?:the )?(?:uploaded )?${libraryNoun} (?:(?:do i have|i (?:have|uploaded)|have i uploaded)|in my (?:library|workspace)))`;
+const libraryNoun = '(?:documents?|pdfs?|files?|reports?|docs?)';
+const owner='(?:i|we)';
+const possession='(?:my|our)';
+const ownedLibrary = `(?:${possession} (?:uploaded )?${libraryNoun}|(?:the )?(?:uploaded )?${libraryNoun} (?:(?:do ${owner} have|${owner} (?:have(?: uploaded)?|uploaded)|have ${owner} uploaded|did ${owner} upload)|(?:are )?in (?:${possession}|the) (?:library|workspace)))`;
 const libraryList = new RegExp(`^(?:what(?: are| is)?|which(?: are| is)?|list(?: all)?|show(?: me)?|tell me(?: about)?) ${ownedLibrary}$`,'i');
-const libraryCount = new RegExp(`^(?:how many|what is the (?:total )?number of) (?:total |my |uploaded )?${libraryNoun}(?: (?:do i have|i have|have i uploaded|did i upload|are there|are in my (?:library|workspace)|in my (?:library|workspace)))?$`,'i');
+const libraryCount = new RegExp(`^(?:how many|what is the (?:total )?number of) (?:total |${possession} |uploaded )?${libraryNoun}(?: (?:do ${owner} have|${owner} have|have ${owner} uploaded|did ${owner} upload|are there|are in (?:${possession}|the) (?:library|workspace)|in (?:${possession}|the) (?:library|workspace)))?$`,'i');
 const eachPages = /^(?:(?:and|also) )?(?:how many pages (?:of|in|does|are in|are there in) (?:each|every|all(?: of)?|my) (?:of (?:my|the) )?(?:documents?|pdfs?|files?|reports?)(?: have)?|(?:the )?page counts? (?:of|for|in) (?:each|every|all(?: of)?|my) (?:of (?:my|the) )?(?:documents?|pdfs?|files?|reports?)|how many pages (?:does )?each (?:have|contain))$/i;
 /** Recognize a combination of inventory clauses, but not mixed document-content requests. */
 function inventoryRequest(question: string): boolean {

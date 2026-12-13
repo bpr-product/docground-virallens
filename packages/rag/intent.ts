@@ -202,6 +202,7 @@ export async function resolveIntentPlan(input:IntentInput,provider:PlanningProvi
         catch(error){
             if(!invalidPlan(error))throw error;
             feedback=error.message.slice(0,600);
+            trace('ask.intent_review_contract_rejected',{attempt,domain:intentDomain(plan),reason:feedback.startsWith('The plan omits requested catalog operations:')?'missing_catalog_operations':feedback.startsWith('Independently identify')?'missing_catalog_requirements':feedback.startsWith('Catalog review must identify')?'invalid_catalog_requirements':'domain_or_verdict'});
             if(attempt===2)return clarification(plan);
         }
     }
@@ -281,8 +282,8 @@ export function plannedCoverage(plan:IntentPlan|undefined,ready:number):'page'|'
 /** Only stable, unambiguous operations bypass semantic planning. In
  * particular, a regex for "uploaded" or "status" must not swallow a mixed
  * natural-language question. The legacy parser remains for cheap exact
- * inventory/help operations and historical compatibility. Discovery must
- * pass the same semantic content-predicate contract as other set queries. */
+ * inventory/help operations and historical compatibility. Explicit discovery
+ * routes preserve the user predicate; semantic discovery verifies relevance. */
 export function initialRoute(question:string):Route{
     const request=documentRequest(question);
     if(request&&request.kind!=='summary')return {kind:'metadata',field:request.kind};

@@ -199,6 +199,11 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
                 assert.match(follow.answer.claims[0]!.text,/15,750 INR/);
                 assert.equal(Number((await meter('cloudflare'))?.calls??0),before);
                 const groqBefore=Number((await meter('groq'))?.calls??0);
+                for(const question of ['What are the documents we have?','Which files do we have?','Show me our documents']){
+                    const inventory=await ask(users[0]!,all.id,question,randomUUID());
+                    assert.equal(inventory.answer.status,'metadata');
+                    assert.ok(inventory.answer.metadataSources?.some(s=>s.documentId===partDoc&&s.documentName==='Parts.pdf'));
+                }
                 for(const question of ['Do we have any motor relay documents?','Give me the relay documents']){
                     const found=await ask(users[0]!,all.id,question,randomUUID());
                     assert.equal(found.answer.status,'answered');
