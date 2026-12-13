@@ -98,7 +98,8 @@ export async function answerFromEvidence(question: string, retrieved: Evidence[]
                 if(complete){
                     const explanation=[answer.explanation,screened.flagged?screenedEvidenceNotice:'',isOverviewQuestion(original)||context.mode==='overview'?'This overview is limited to the information supported by the retrieved excerpts.':''].filter(Boolean).join(' ');
                     const result=partial&&mayReturnPartial&&!conflictSeen?mergeVerifiedAnswers(partial,answer):answer;
-                    return {answer:deduplicateClaims({...result,explanation}),stage:attempt===1?'verified':'verified_after_repair',attempts:attempt,draftClaims};
+                    const note=partial?' Verified portions from both attempts are included; unverified details are not shown.':'';
+                    return {answer:deduplicateClaims({...result,explanation:(explanation+note).trim()}),stage:partial?'verified_partial':attempt===1?'verified':'verified_after_repair',attempts:attempt,draftClaims};
                 }
                 if(mayReturnPartial&&!conflictSeen&&answer.status==='answered'&&verdicts.length===validCount){
                     const subset=reviewedSubset(answer,verdicts);

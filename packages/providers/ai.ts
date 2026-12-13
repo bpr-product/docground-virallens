@@ -78,7 +78,7 @@ async function structured<T extends z.ZodType>(schema:T,system:string,prompt:str
             const output=Math.min(3000,maxTokens+256);
             return guardedAI(generationEstimate(system,prompt,jsonSchema,output),async(signal,report)=>checked(await groq.structured(jsonSchema,system,prompt,output,signal,report)),undefined,'groq',{waitForWindow});
         };
-        const result=await generateWithAvailability([{provider:config.AI_PROVIDER,run:primary},{provider:'groq',run:backup}],work.generationProvider??(generationPreference==='groq'?'groq':config.AI_PROVIDER),(failed,error)=>trace('ai.provider_switch_eligible',{provider:failed,code:error instanceof AppError?error.code:'UNKNOWN'}));
+        const result=await generateWithAvailability([{provider:config.AI_PROVIDER,run:primary},{provider:'groq',run:backup}],generationPreference==='groq'?'groq':config.AI_PROVIDER,(failed,error)=>trace('ai.provider_switch_eligible',{provider:failed,code:error instanceof AppError?error.code:'UNKNOWN'}));
         if(work.generationProvider!==result.provider)trace('ai.generation_selected',{provider:result.provider});
         work.generationProvider=result.provider;
         return result.value;

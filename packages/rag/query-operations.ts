@@ -18,7 +18,7 @@ export function enumerationRequest(question:string):boolean{
 export function terminalDocumentAlias(question:string,docs:DocumentContext[]):{document?:DocumentContext;ambiguous?:boolean;label?:string}{
     const q=question.trim().replace(/[.!?]+$/,'').trim();
     if(/\b(?:compare|versus|vs|between|across|both|other)\b/i.test(q))return {};
-    const match=/\b(?:in|from|of)\s+(?:the\s+|my\s+|our\s+)?([\p{L}\p{N}][\p{L}\p{N}_ -]{2,100}?)(?:\s+(?:pdf|document|report|file))?$/iu.exec(q);
+    const match=/\b(?:in|from)\s+(?:the\s+|my\s+|our\s+)?([\p{L}\p{N}][\p{L}\p{N}_ -]{2,100}?)(?:\s+(?:pdf|document|report|file))?$/iu.exec(q);
     if(!match)return {};
     const label=match[1]!.trim();
     if(/^(?:this|that|those|these|it|the|my|our|all|previous|current|same|documents?|files?|reports?|pdfs?|library|workspace)\b/i.test(label))return {};
@@ -33,6 +33,6 @@ export function explicitEnumeration(question:string,docs:DocumentContext[],histo
     if(!enumerationRequest(question))return false;
     if(/\b(?:this|that|those|these|it|its|their|previous|same|them)\b/i.test(question))return false;
     if(/\b(?:documents?|files?|reports?|pdfs?)\s+(?:have|uploaded|updated|are searchable)\b/i.test(question))return false;
-    return !!terminalDocumentAlias(question,docs).document||docs.length===1||
+    return !!terminalDocumentAlias(question,docs).document||docs.some(d=>question.toLowerCase().includes(d.name.toLowerCase()))||docs.length===1||
         (/\b(?:all|every|each|complete)\b/i.test(question)&&!history.length);
 }

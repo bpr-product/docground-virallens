@@ -116,7 +116,7 @@ export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | nu
     // Cross-library and whole-document operations retain deliberate coverage.
     // Topic requests no longer force unrelated documents/pages into early slots.
     const coverageCandidates=mode?prioritizeExact<Hit>(opening.rows,direct):direct;
-    const ranked=mode?prioritizeExact<Hit>([...pinned.rows,...exact.rows],prioritizeCoverage(coverageCandidates,mode)):direct;
+    const ranked=mode?prioritizeExact<Hit>([...pinned.rows,...exact.rows],prioritizeCoverage(coverageCandidates,mode,Math.min(24,policy.candidatesPerSearch))):direct;
     const summarize = (rows: Hit[]) => rows.map((r, index) => ({ rank: index + 1, distance: r.distance, chunkId: r.chunkId, page: r.pageNumber, ordinal: r.ordinal, kind: r.kind, documentId: r.documentId, chars: r.content.length, preview: traceContent(r.content) }));
     trace('search.candidates', { semantic: semantic.rows.length, keyword: keywords.rows.length, exact: exact.rows.length, merged: ranked.length, semanticHits: summarize(semantic.rows.slice(0, 10)), keywordHits: summarize(keywords.rows.slice(0, 10)), exactHits: summarize(exact.rows) });
     // Expand nearby text only after ranking. All expansion uses the identical eligibility predicate.

@@ -40,9 +40,8 @@ function validatedRow(row:TableRow,table:TableDescriptor):{number:number;claim:A
         !headers||!cells||headers.length!==cells.length||headers.length!==table.headers.length||
         headers.some((h,i)=>normal(h)!==normal(table.headers[i]!))||new Set(headers.map(normal)).size!==headers.length||
         screenEvidence([row]).flagged||normal(row.content).length>answerLimits.quoteChars)return;
-    const lines=row.content.split(/\r?\n/).map(normal);
-    if(!lines.includes('Table '+(table.table+1)+', row '+s.row))return;
-    if(!cells.some(c=>normal(c))||headers.some((h,i)=>!lines.includes(normal(h+': '+(cells[i]||'[empty]')))))return;
+    const encoded='Table '+(table.table+1)+', row '+s.row+'\n'+headers.map((h,i)=>h+': '+(cells[i]||'[empty]')).join('\n');
+    if(!cells.some(c=>normal(c))||!normal(row.content).includes(normal(encoded)))return;
     const text=headers.map((h,i)=>normal(h)+': '+(normal(cells[i]!)||'[empty]')).join(' · ');
     if(text.length>answerLimits.claimChars)return;
     return {number:Number(s.row),claim:{text,supports:[{evidenceId:row.id,quote:row.content}]}};
@@ -68,5 +67,5 @@ export function tableAnswer(tables:TableDescriptor[],rows:TableRow[],complete:bo
         }
         sections.push({label:table.documentName+' — page '+table.pageNumber+', table '+(table.table+1),start,end:claims.length});
     }
-    return {status:'answered',claims,citations,catalogSections:sections,explanation:'Listed '+claims.length+' extracted rows from '+tables.length+' relevant '+(tables.length===1?'table':'tables')+'. Each row is copied from and checked against its source. This is the listed document data, not a live inventory record.'+(extractionIncomplete.length?' Extraction may be incomplete in '+extractionIncomplete.join(', ')+'. Check the original PDF for additional content.':'')};
+    return {status:'answered',claims,citations,catalogSections:sections,explanation:'Listed '+claims.length+' extracted rows from '+tables.length+' relevant '+(tables.length===1?'table':'tables')+'. Each row is copied from and checked against its source. These are records in the uploaded document, not a live external-system query.'+(extractionIncomplete.length?' Extraction may be incomplete in '+extractionIncomplete.join(', ')+'. Check the original PDF for additional content.':'')};
 }

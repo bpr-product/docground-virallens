@@ -204,15 +204,13 @@ function latestDocumentSubject(history:HistoryTurn[]):HistoryTurn|undefined {
  * or an unambiguous singleton with no competing reference. Keep ordinary
  * topic summaries and genuinely ambiguous requests in the semantic planner. */
 export function documentSummaryScope(question:string,docs:DocumentContext[],history:HistoryTurn[],scope:string[]|null):ContentScope|undefined {
-    const request=documentRequest(question);
+    // The UI appends an explicit filename annotation to a clarification.
+    // Interpret the original operation, but validate the whole request's name.
+    const operation=question.replace(/\s*\(Use the document "[^"\r\n]+\.pdf"\.\)\s*$/i,'');
+    const request=documentRequest(operation);
+    if(request?.kind!=='summary')return;
     const selected=scope===null?docs:docs.filter(d=>scope.includes(d.id));
     const names=namedDocuments(question,selected);
-    // Explicit file selection wins over an unresolved conversational pronoun.
-    if(request?.kind!=='summary'){
-        if(/^(?:please )?(?:summari[sz]e|(?:give|show|provide)(?: me)? (?:a |the )?(?:summary|overview))\b/i.test(question.trim())&&names.named.length===1&&!names.unknown&&!names.ambiguous)
-            return {scope:[names.named[0]!.id],clarify:false};
-        return;
-    }
     if(names.unknown||names.ambiguous)return {scope,clarify:true};
     if(names.named.length===1)return {scope:[names.named[0]!.id],clarify:false};
     if(request.target.kind!=='reference')return;
