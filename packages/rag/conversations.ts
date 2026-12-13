@@ -6,7 +6,7 @@ import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
 import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches, planIntent } from '../providers/ai.ts';
-import { abstain, coverageMode, screenEvidence, evidenceFirstQuestion,libraryWideQuestion } from './evidence.ts';
+import { abstain, coverageMode, screenEvidence, evidenceFirstQuestion,libraryWideQuestion,independentLibraryOverview } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence,retrieveDocumentSearch } from './retrieval.ts';
@@ -193,8 +193,8 @@ async function answerQuestion(userId: string, id: string, question: string, requ
         // cannot be silently replaced by a failed LLM rewrite.
         const context = contextualQuestion(question,start.turn);
         const query = route.kind === 'discovery' ? route.topic : plannedQuery(question,context.query,plan);
-        const prompt=directSummary?context.prompt+'\nServer resolved the subject to the selected PDF. Summarize its purpose, main sections, key rules, and important exceptions using current evidence across its pages, not the prior chat.':plannedPrompt(context.prompt,plan);
-        const plannedMode=directSummary?'page':plannedCoverage(plan,start.ready);
+        const prompt=independentLibraryOverview(question)?context.prompt+'\nSummarize the major supported subject matter of every searchable document represented in the excerpts. Group by document; identify missing coverage, and never invent unseen sections.':directSummary?context.prompt+'\nServer resolved the subject to the selected PDF. Summarize its purpose, main sections, key rules, and important exceptions using current evidence across its pages, not the prior chat.':plannedPrompt(context.prompt,plan);
+        const plannedMode=directSummary?'page':independentLibraryOverview(question)?(start.ready===1?'page':'document'):plannedCoverage(plan,start.ready);
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
         keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,{...activeModels,generation:activeGenerationIdentity},!!directSummary||!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
         const vectorKey=queryEmbeddingKey(query,start.revision,start.effectiveScope,activeModels.embedding);

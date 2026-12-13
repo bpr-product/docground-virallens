@@ -126,11 +126,20 @@ export function identifierPatterns(question: string): string[] {
 }
 /** Topic-wide coverage differs from a request for every document. */
 export function libraryWideQuestion(question:string):boolean{
-    return /\b(?:compare|comparison|versus|vs\.?|differences? between|across|both|each|every)\b/i.test(question)||
+    return independentLibraryOverview(question)|| /\b(?:compare|comparison|versus|vs\.?|differences? between|across|both|each|every)\b/i.test(question)||
         /\b(?:all|entire|complete|whole)\s+(?:(?:the|my|uploaded|selected)\s+)*(?:documents?|pdfs?|files?|reports?|library|workspace)\b/i.test(question)||
         /\b(?:summari[sz]e|summary|overview)\b.{0,60}\b(?:my|the|these|those|uploaded|selected)\s+(?:documents|pdfs|files|reports)\b/i.test(question);
 }
+/** An explicit overview of the authorized collection is a content operation,
+ * not a catalog count or a follow-up referring to an earlier answer. */
+export function independentLibraryOverview(question:string):boolean{
+    const q=question.normalize('NFKC').trim().replace(/[.!?]+$/,'').trim().replace(/\s+/g,' ');
+    const collection='(?:all (?:of )?)?(?:(?:my|our|the|uploaded|selected) )*(?:documents|pdfs|files|reports|library|workspace)';
+    const summary='(?:summari[sz]e(?: (?:the )?(?:main|key) (?:points|findings))?|(?:give|show|provide)(?: me)? (?:a |an |the )?(?:summary|overview|key points|main points))';
+    return new RegExp('^(?:please )?'+summary+' (?:(?:of|across|from|in) )?'+collection+'(?: please)?$','i').test(q);
+}
 export function evidenceFirstQuestion(question:string):boolean{
+    if(independentLibraryOverview(question))return true;
     // Catalog and provenance stay with their existing routers. Only explicit
     // independent content operations can skip speculative intent planning.
     if(/\b(?:upload(?:ed|s)?|files?|pdfs?|documents?|reports?|library|workspace|previous|last|earlier|your answer|source|citation|compare|versus|vs|(?:and|or)\s+(?:what|which|when|why|how|show|give|list)|this|that|those|these|its|their|them)\b/i.test(question))return false;
@@ -170,7 +179,7 @@ export function selectDiscoveryEvidence<T extends Omit<Evidence,'id'>>(rows: T[]
  * near-duplicate high-ranked hits. Direct factual questions keep their original rank. */
 export function coverageMode(question: string, scopedDocuments: number | null): 'document' | 'page' | null {
     const compare=/\b(?:compare|comparison|versus|vs\.?|differences? between|similarities|across|both|each)\b/i.test(question);
-    const overview=/\b(?:summari[sz]e|summary|overview|architecture|archtecture|key points|main points|complete workflow|what .{0,100} about)\b/i.test(question);
+    const overview=independentLibraryOverview(question)||/\b(?:summari[sz]e|summary|overview|architecture|archtecture|key points|main points|complete workflow|what .{0,100} about)\b/i.test(question);
     const metrics=/\b(?:entire|full|complete|all)\b.{0,60}\b(?:measurements?|dimensions?|specifications?|parameters?)\b/i.test(question);
     if (!compare&&!overview&&!metrics) return null;
     return scopedDocuments===1?'page':'document';

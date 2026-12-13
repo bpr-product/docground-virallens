@@ -1,7 +1,7 @@
 import type { Tx } from '../database/db.ts';
 import { policy } from '../core/policy.ts';
 import { activeModels } from '../providers/ai.ts';
-import { lexicalQuery, reciprocalRank, selectEvidence, prioritizeHits, identifierPatterns, prioritizeExact, selectDiscoveryEvidence, coverageMode, prioritizeCoverage, libraryWideQuestion } from './evidence.ts';
+import { lexicalQuery, reciprocalRank, selectEvidence, prioritizeHits, identifierPatterns, prioritizeExact, selectDiscoveryEvidence, coverageMode, prioritizeCoverage, libraryWideQuestion, independentLibraryOverview } from './evidence.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
 import type { Evidence } from './evidence.ts';
 import { rankRelevantEvidence } from './evidence-ranking.ts';
@@ -55,7 +55,7 @@ export async function retrieve(tx: Tx, workspaceId: string, scope: string[] | nu
     // predicate. Browser IDs and prior answer text are never source evidence.
     const pinned = pinnedChunkIds.length ? await tx.query<Hit>(`${source} AND c.id=ANY($5::uuid[]) ORDER BY array_position($5::uuid[],c.id) LIMIT 8`, [...args,pinnedChunkIds.slice(0,8)]) : {rows:[] as Hit[]};
     // Representative page/document coverage when vector search is unavailable.
-    const opening=!vector&&mode?await tx.query<Hit>(`WITH eligible AS (${source}), ranked AS (SELECT *,row_number() OVER(PARTITION BY ${partition} ORDER BY "pageNumber",(length(content)>=80) DESC,ordinal,id) AS pos FROM eligible) SELECT * FROM ranked ORDER BY pos,"pageNumber",ordinal,id LIMIT $5`,[...args,policy.candidatesPerSearch]):{rows:[] as Hit[]};
+    const opening=mode&&(!vector||independentLibraryOverview(originalQuery)||plannedMode==='page')?await tx.query<Hit>(`WITH eligible AS (${source}), ranked AS (SELECT *,row_number() OVER(PARTITION BY ${partition} ORDER BY "pageNumber",(length(content)>=80) DESC,ordinal,id) AS pos FROM eligible) SELECT * FROM ranked ORDER BY pos,"pageNumber",ordinal,id LIMIT $5`,[...args,policy.candidatesPerSearch]):{rows:[] as Hit[]};
     const fused=reciprocalRank<Hit>([semantic.rows,keywords.rows,opening.rows]);
     const reranked=rankRelevantEvidence(query,fused,!!mode);
     const direct=prioritizeExact<Hit>([...pinned.rows,...exact.rows],reranked);

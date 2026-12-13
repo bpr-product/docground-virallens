@@ -283,3 +283,16 @@ test('detailed answers use the same claim ceiling in citation validation and ind
     const excess={...draft,claims:Array.from({length:answerLimits.claims+1},()=>draft.claims[0]!)};
     assert.equal((await answerFromEvidence('Give me the complete dimensions',[source],{draft:async()=>excess,verify:async()=>{throw Error('oversized response cannot be verified')}})).answer.status,'insufficient_evidence');
 });
+
+
+test('explicit independent library overviews bypass speculative planning but retain document coverage',async()=>{
+    const {independentLibraryOverview,coverageMode}=await import('../packages/rag/evidence.ts');
+    for(const q of ['Summarize the key points across my documents.','Summarize all uploaded PDFs','Give me an overview of my reports','Provide a summary of the library']){
+        const normalized=q;
+        assert.equal(independentLibraryOverview(normalized),true,normalized);
+        assert.equal(evidenceFirstQuestion(normalized),true,normalized);
+        assert.equal(libraryWideQuestion(normalized),true,normalized);
+        assert.equal(coverageMode(normalized,3),'document');
+    }
+    for(const q of ['Summarize those documents','Summarize Roof.pdf','Summarize my documents and tell me their upload dates','How many documents are in my library?'])assert.equal(independentLibraryOverview(q),false,q);
+});
