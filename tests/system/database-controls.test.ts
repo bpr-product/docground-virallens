@@ -184,6 +184,10 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
                 await tx.query("INSERT INTO docground.documents(id,workspace_id,name,status) VALUES($1,$2,'Parts.pdf','partial')",[partDoc,ws]);
                 await tx.query("INSERT INTO docground.versions(id,workspace_id,document_id,number,storage_key,checksum,byte_size,page_count,embedding_model,status,warnings) VALUES($1,$2,$3,1,$1::uuid::text,'synthetic',1,1,$4,'partial',$5)",[partVersion,ws,partDoc,activeModels.embedding,JSON.stringify([semanticWarning])]);
                 await tx.query("UPDATE docground.documents SET active_version_id=$2 WHERE id=$1",[partDoc,partVersion]);
+                // Library inventory represents accepted uploads, not just a
+                // fabricated active version. Mirror the completed ingest job
+                // that the actual storage-acceptance lifecycle creates.
+                await tx.query("INSERT INTO docground.jobs(workspace_id,document_id,version_id,kind,status) VALUES($1,$2,$3,'ingest','completed')",[ws,partDoc,partVersion]);
                 await tx.query("INSERT INTO docground.chunks(id,workspace_id,version_id,ordinal,page_number,kind,content,source) VALUES($1,$2,$3,0,1,'table',$4,jsonb_build_object('method','pdf_text'))",[partChunk,ws,partVersion,'Part code: TX-840\nDescription: Motor relay\nUnit: Piece\nUnit rate (INR): 3,150']);
                 await bumpRevision(tx,ws);
             });
@@ -203,6 +207,10 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
                     const inventory=await ask(users[0]!,all.id,question,randomUUID());
                     assert.equal(inventory.answer.status,'metadata');
                     assert.ok(inventory.answer.metadataSources?.some(s=>s.documentId===partDoc&&s.documentName==='Parts.pdf'));
+                    // The earlier cache-only fixture was never accepted by
+                    // storage; a list must not falsely claim it was uploaded.
+                    assert.ok(!inventory.answer.metadataSources?.some(s=>s.documentId===doc));
+                    assert.match(inventory.answer.claims[0]!.text,/1 uploaded document/);
                 }
                 for(const question of ['Do we have any motor relay documents?','Give me the relay documents']){
                     const found=await ask(users[0]!,all.id,question,randomUUID());

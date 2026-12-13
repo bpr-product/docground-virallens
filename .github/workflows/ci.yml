@@ -42,5 +42,17 @@ jobs:
       - run: npm test
       - run: npm run test:parser
       - run: npm run migrate
-      - run: npm run test:system
+      - name: Database integration tests
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run test:system 2>&1 | tee system-test.log
+      - name: Retain disposable database test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-test-diagnostics
+          path: system-test.log
+          if-no-files-found: ignore
+          retention-days: 3
       - run: npm run build
