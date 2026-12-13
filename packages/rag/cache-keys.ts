@@ -6,7 +6,7 @@ import { isFollowup } from './routing.ts';
 import { evidencePacket } from './evidence-ranking.ts';
 
 // Bump whenever prompt, retrieval, verification or interpretation changes.
-export const answerCacheVersion = 'grounded-v15-discourse-relevance-2026-12-14';
+export const answerCacheVersion = 'grounded-v16-operation-aware-source-units-2026-12-14';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type CacheDocument = {id:string; status:string; active_version_id:string|null; name:string; embedding_model:string|null};
 export type CacheKeys = { exact:string; semantic:string|null };

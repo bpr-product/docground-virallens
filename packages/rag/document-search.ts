@@ -56,8 +56,10 @@ export function literalDocumentMatches(topic:string,retrieved:Evidence[]):Answer
 export function continuationTopic(question:string,history:{question:string;status?:string;contextRole?:string}[]):string|undefined{
     const q=question.normalize('NFKC').trim().replace(/[.!?]+$/,'').trim().replace(/\s+/g,' ')
         .replace(/^(?:okay|ok|sure|yes|alright)[,\s]+/i,'');
-    if(!/^(?:(?:give|show|provide)(?: me)? (?:all |the |some |more )?(?:information|details|facts|a summary|an overview)(?: (?:that )?you have)? (?:about|on|of|from)|tell me (?:more )?about|summari[sz]e|explain) (?:the |this |that |these |those )?(?:documentation|documents?|reports?|pdfs?|files?|docs?)$/i.test(q))return;
+    if(!/^(?:(?:give|show|provide)(?: me)? (?:all |the |some |more )?(?:information|details|facts|(?:a )?summary|(?:an )?overview)(?: (?:that )?you have)? (?:about|on|of|from)|tell me (?:more )?about|summari[sz]e|explain) (?:the |this |that |these |those )?(?:documentation|documents?|reports?|pdfs?|files?|docs?)$/i.test(q))return;
     const latest=history.at(-1);
     if(!latest||latest.contextRole!=='discovery'||!['answered','insufficient_evidence'].includes(latest.status??''))return;
+    // A successful singular file reference belongs to documentSummaryScope.
+    if(latest.status==='answered'&&/\b(?:summari[sz]e|summary|overview)\b/i.test(q)&&/\b(?:this|that|the) (?:document|pdf|report|file)\b/i.test(q))return;
     return documentSearchTopic(latest.question);
 }

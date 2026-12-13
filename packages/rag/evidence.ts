@@ -71,6 +71,23 @@ export function validateDraft(draft: AnswerDraft, evidence: Evidence[]): Answer 
     // Explanation is fixed; never publish an unverified model narrative.
     return { status: draft.status, claims, citations, explanation: draft.status === 'conflicting_evidence' ? 'Your documents contain differing information. Check the cited sources before deciding which applies.' : '' };
 }
+/** Validate each claim independently, retaining only exact valid source links.
+ * The strict validator remains the source of all shape and citation rules.
+ * Returned aliases correspond to original claim positions for repair. */
+export function validateClaimBatch(draft:AnswerDraft,evidence:Evidence[]):{answer:Answer;draft:AnswerDraft;rejected:number[]}{
+    if(draft.status!=='answered'&&draft.status!=='conflicting_evidence'||!draft.claims.length||draft.claims.length>answerLimits.claims)
+        return {answer:validateDraft(draft,evidence),draft:{...draft,claims:[]},rejected:draft.claims.map((_,i)=>i)};
+    const claims:Answer['claims']=[],citations:Answer['citations']=[],valid:AnswerDraft['claims']=[],rejected:number[]=[];
+    for(const [index,claim] of draft.claims.entries()){
+        const result=validateDraft({...draft,claims:[claim]},evidence);
+        if(!result.claims.length){rejected.push(index);continue;}
+        citations.push(...result.citations.map(c=>({...c,claimIndex:claims.length})));
+        claims.push(result.claims[0]!);valid.push(claim);
+    }
+    const accepted={...draft,claims:valid};
+    if(!claims.length)return {answer:abstain(),draft:accepted,rejected};
+    return {answer:{status:draft.status,claims,citations,explanation:draft.status==='conflicting_evidence'?'Your documents contain differing information. Check the cited sources before deciding which applies.':''},draft:accepted,rejected};
+}
 export function reciprocalRank<T extends {
     id: string;
 }>(lists: T[][], k = 60): Array<T & {

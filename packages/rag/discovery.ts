@@ -35,7 +35,7 @@ export function decodeDiscoverySelections(value:unknown,groups:DiscoveryGroup[])
     }
     return result;
 }
-type Provider = { propose: (topic: string, evidence: Evidence[]) => Promise<DiscoveryMatch[]>; verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>; review?: (draft: AnswerDraft,evidence: Evidence[],question: string)=>Promise<boolean[]> };
+type Provider = { propose: (topic: string, evidence: Evidence[]) => Promise<DiscoveryMatch[]>; verify: (draft: AnswerDraft, evidence: Evidence[], question: string) => Promise<boolean>; review?: (draft: AnswerDraft,evidence: Evidence[],question: string)=>Promise<boolean[]>; confirm?:(topic:string,evidence:Evidence[])=>Promise<DiscoveryMatch[]> };
 /** Count distinct verified documents on the server. Never turn a sample into an exact total. */
 export async function discover(topic: string, retrieved: Evidence[], searchable: number, provider: Provider): Promise<Answer> {
     const screened = screenEvidence(retrieved);
@@ -45,6 +45,28 @@ export async function discover(topic: string, retrieved: Evidence[], searchable:
     const none = (reason: string): Answer => ({ status: 'insufficient_evidence', claims: [], citations: [], explanation: `${reason} ${coverage}` });
     if (!evidence.length) return none(screened.flagged ? 'No usable factual excerpts remained after screening model-directed instructions.' : 'No candidate documents were available.');
     const matches = await traced('discovery.propose', { examined, topic: traceContent(topic) }, () => provider.propose(topic, evidence));
+    if(provider.confirm){
+        // Independent relevance selection considers all excerpts of each
+        // proposed document. It can choose stronger original evidence, but
+        // cannot approve a document outside the first candidate set.
+        const proposedIds=new Set(matches.filter(m=>normal(m.quote).length>=16&&evidence.some(e=>e.id===m.evidenceId&&normal(e.content).includes(normal(m.quote)))).map(m=>evidence.find(e=>e.id===m.evidenceId)!.documentId));
+        if(!proposedIds.size)return none('No matching documents could be verified from the sampled excerpts.');
+        const candidates=evidence.filter(e=>proposedIds.has(e.documentId));
+        const confirmed=await traced('discovery.confirm',{proposed:proposedIds.size},()=>provider.confirm!(topic,candidates));
+        const seen=new Set<string>(),claims:AnswerDraft['claims']=[];
+        for(const match of confirmed){
+            const e=candidates.find(row=>row.id===match.evidenceId);
+            if(!e||seen.has(e.documentId)||normal(match.quote).length<16)continue;
+            const claim={text:e.documentName+' — relevant extracted passage on page '+e.pageNumber+'.',supports:[{evidenceId:e.id,quote:match.quote}]};
+            if(!validateDraft({status:'answered',claims:[claim],explanation:''},candidates).claims.length)continue;
+            seen.add(e.documentId);claims.push(claim);
+        }
+        trace('discovery.independent_selection',{proposed:proposedIds.size,confirmed:seen.size,selectedEvidence:confirmed.map(m=>m.evidenceId)});
+        if(!claims.length)return none('The proposed document matches could not be verified reliably.');
+        const answer=validateDraft({status:'answered',claims,explanation:''},candidates);
+        if(!answer.claims.length)return none('The proposed document matches could not be verified reliably.');
+        return {...answer,explanation:'Found '+claims.length+' independently verified matching '+(claims.length===1?'document':'documents')+'. '+coverage+(screened.flagged?' '+screenedEvidenceNotice:'')};
+    }
     const seen = new Set<string>();
     const claims: AnswerDraft['claims'] = [];
     for (const match of matches.slice(0, 12)) {
