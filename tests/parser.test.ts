@@ -206,18 +206,3 @@ test('hosted acceptance fixture is a readable native multipage PDF with real rat
     assert.equal(other.pageCount,1);
     assert.ok(buildChunks(other).some(c=>c.text.includes('90 days')));
 });
-
-
-test('held-out registry fixture preserves seven complete native station rows and independent access table',async()=>{
-    const {reviewerPdf}=await import('../scripts/reviewer-fixture.mjs');
-    const parsed=await parseLocalPdf(reviewerPdf(0,'registry'));
-    const chunks=buildChunks(parsed);
-    assert.equal(parsed.pageCount,2);
-    const rows=chunks.filter(c=>c.pageNumber===1&&c.kind==='table'&&c.source?.headers?.includes('Station code'));
-    assert.equal(rows.length,7);
-    for(let i=0;i<7;i++){
-        assert.ok(rows[i]!.source?.cells?.includes('ST-'+(i+1)));
-        assert.ok(rows[i]!.source?.cells?.includes(String(40+i*3)));
-    }
-    assert.ok(chunks.some(c=>c.pageNumber===2&&c.kind==='table'&&c.text.includes('Researcher')));
-});

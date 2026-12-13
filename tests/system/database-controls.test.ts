@@ -223,32 +223,6 @@ test('shared PostgreSQL admission, tenant boundaries and revision-safe caches',a
                 assert.equal(Number((await meter('cloudflare'))?.calls??0),before);
                 assert.equal(Number((await meter('groq'))?.calls??0),groqBefore);
                 await forUser(users[1]!,async(tx,ws)=>assert.deepEqual(await retrieveStructuredRateEvidence(tx,ws,null,null,'TX-840'),[]));
-                // Real database table group reads must be scope/current-version
-                // fenced, including the second table read after model selection.
-                const {readTableCatalog,readTableRows}=await import('../../packages/rag/retrieval.ts');
-                const {tableAnswer}=await import('../../packages/rag/structured-tables.ts');
-                const headers=['Station code','Depth (cm)','Samples'];
-                const stationRows=Array.from({length:7},(_,i)=>({row:i+2,cells:['ST-'+(i+1),String(10+i),String(2+i)]}));
-                await forUser(users[0]!,async(tx,ws)=>{
-                    await lockWorkspace(tx,ws);
-                    // The pre-existing rate fixture is intentionally not a
-                    // parser-derived table group. Add a separate current table.
-                    for(const [i,record] of stationRows.entries()){
-                        const content='Table 1, row '+record.row+'\n'+headers.map((h,j)=>h+': '+record.cells[j]).join('\n');
-                        await tx.query("INSERT INTO docground.chunks(workspace_id,version_id,ordinal,page_number,kind,content,source) VALUES($1,$2,$3,2,'table',$4,$5)",[ws,partVersion,10+i,content,JSON.stringify({method:'pdf_text',table:0,row:record.row,headers,cells:record.cells})]);
-                    }
-                    const catalog=await readTableCatalog(tx,ws,[partDoc]);
-                    // The earlier synthetic rate row has no table identity;
-                    // the catalog truthfully marks this document incomplete.
-                    assert.equal(catalog.complete,false);
-                    const table=catalog.tables.find(t=>t.pageNumber===2);
-                    assert.ok(table);assert.equal(table.rowCount,7);
-                    const read=await readTableRows(tx,ws,[partDoc],[table]);
-                    assert.equal(read.length,7);assert.equal(tableAnswer([table],read,true)?.claims.length,7);
-                    assert.deepEqual(await readTableRows(tx,ws,[doc],[table]),[]);
-                    await tx.query('DELETE FROM docground.chunks WHERE version_id=$1 AND ordinal>=10',[partVersion]);
-                });
-                await forUser(users[1]!,async(tx,ws)=>assert.deepEqual((await readTableCatalog(tx,ws,null)).tables,[]));
                 await forUser(users[0]!,async(tx,ws)=>{
                     await lockWorkspace(tx,ws);
                     await tx.query("UPDATE docground.versions SET embedding_model='old-space',status='ready',warnings='[]' WHERE id=$1",[partVersion]);

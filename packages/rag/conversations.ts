@@ -5,11 +5,11 @@ import { consume } from '../database/usage.ts';
 import { AppError, conflict, notFound } from '../core/errors.ts';
 import { policy } from '../core/policy.ts';
 import type { Answer, Citation } from '../core/contracts.ts';
-import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, selectDocumentEvidence, confirmDocumentEvidence, selectTableDescriptors, planIntent } from '../providers/ai.ts';
+import { activeModels, embedTexts, draftAnswer, verifyClaims, reviewClaims, proposeDocumentMatches, reviewDocumentMatches, planIntent } from '../providers/ai.ts';
 import { abstain, coverageMode, screenEvidence, evidenceFirstQuestion,libraryWideQuestion,independentLibraryOverview } from './evidence.ts';
 import { answerFromEvidence, greeting, isGreeting } from './answering.ts';
 import { trace, traced, traceContent } from '../core/trace.ts';
-import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence,retrieveDocumentSearch,readTableCatalog,readTableRows } from './retrieval.ts';
+import { retrieve, retrieveDiscovery,retrieveStructuredRateEvidence,retrieveDocumentSearch } from './retrieval.ts';
 import { structuredRateTarget,structuredRateAnswer,uniquelyLocatedRateDocument } from './structured-rates.ts';
 import { answerCoverageNotes } from './coverage.ts';
 import { routeQuestion, guidanceFor, provenanceAnswer, metadataAnswer, resolveDocument, contentScope, documentSummaryScope, clarifyDocument, contextualTurn, contextualQuestion } from './routing.ts';
@@ -18,8 +18,6 @@ import { intentInput, routeFromIntent, plannedReference, attributedReply, conver
 import { queryLibraryBatch } from './library-query.ts';
 import { libraryRecords } from './library.ts';
 import { discover } from './discovery.ts';
-import {enumerationRequest,explicitEnumeration} from './query-operations.ts';
-import {tableAnswer,tablePolicy} from './structured-tables.ts';
 import { documentSearchTopic,literalDocumentMatches,continuationTopic } from './document-search.ts';
 import { extractionWarnings } from '../documents/health.ts';
 import { InFlightAnswers } from './in-flight.ts';
@@ -74,8 +72,7 @@ async function scopeState(tx: Tx, scope: string[] | null) { const { rows } = awa
     embedding_model: string | null;
     warnings: string[] | null;
     has_vectors: boolean;
-    page_count:number|null;
-}>(`SELECT d.id,d.name,d.status,d.active_version_id,v.embedding_model,v.warnings,v.page_count,EXISTS(SELECT 1 FROM docground.chunks c WHERE c.workspace_id=d.workspace_id AND c.version_id=v.id AND v.embedding_model=$2 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$3) AS has_vectors FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.status<>'deleting' AND ($1::uuid[] IS NULL OR d.id=ANY($1))`, [scope,activeModels.embedding,activeModels.dimensions]); if (scope && rows.length !== scope.length)
+}>(`SELECT d.id,d.name,d.status,d.active_version_id,v.embedding_model,v.warnings,EXISTS(SELECT 1 FROM docground.chunks c WHERE c.workspace_id=d.workspace_id AND c.version_id=v.id AND v.embedding_model=$2 AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=$3) AS has_vectors FROM docground.documents d LEFT JOIN docground.versions v ON v.workspace_id=d.workspace_id AND v.id=d.active_version_id WHERE d.status<>'deleting' AND ($1::uuid[] IS NULL OR d.id=ANY($1))`, [scope,activeModels.embedding,activeModels.dimensions]); if (scope && rows.length !== scope.length)
     throw conflict('A selected document is no longer available. Start a new conversation.'); return rows; }
 const inFlightAnswers = new InFlightAnswers<Message>();
 export function ask(userId: string, id: string, question: string, requestId: string): Promise<Message> {
@@ -146,7 +143,7 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     // history index. The answer itself still requires fresh PDF evidence.
     const priorTopic=route.kind==='content'&&!snapshot.structured?continuationTopic(question,snapshot.history):undefined;
     const directSummary=route.kind==='content'&&!snapshot.structured&&!priorTopic?documentSummaryScope(question,documentContext,snapshot.history,snapshot.scope):undefined;
-    const directContent=route.kind==='content'&&!directSummary&&(!!priorTopic||evidenceFirstQuestion(question)||explicitEnumeration(question,documentContext,snapshot.history));
+    const directContent=route.kind==='content'&&!directSummary&&(!!priorTopic||evidenceFirstQuestion(question));
     const plan=route.kind==='content'&&!snapshot.structured&&!directSummary&&!directContent&&!listedUnitPriceIntent(question)?await planIntent(intentInput(question,documentContext,snapshot.replies,snapshot.accepted)):undefined;
     if(plan)route=routeFromIntent(plan);
     const reference=directContent||(route.kind==='discovery'&&documentSearchTopic(question))?'independent' as const:plannedReference(plan);
@@ -193,46 +190,11 @@ async function answerQuestion(userId: string, id: string, question: string, requ
     }
     else if (!start.ready) answer = abstain('There are no searchable documents in this conversation yet. Upload a PDF and wait until processing completes.');
     else {
-        // The table executor is a first-class content operation. The provider
-        // selects source groups, never values. Re-read every row under the same
-        // revision/scope fence; no transaction spans model inference.
-        let structuredTable:Answer|undefined;
-        if(route.kind==='content'&&!directSummary&&!priorTopic&&enumerationRequest(question)){
-            const catalog=await forUser(userId,async(tx,ws)=>{
-                if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
-                await conversation(tx,id);
-                return readTableCatalog(tx,ws,start.effectiveScope);
-            });
-            trace('table.catalog',{complete:catalog.complete,groups:catalog.tables.length});
-            if(catalog.complete&&catalog.tables.length){
-                const selected=await selectTableDescriptors(question,catalog.tables);
-                if(selected.length){
-                    const count=selected.reduce((n,t)=>n+t.rowCount,0);
-                    if(count>tablePolicy.maxRows){
-                        structuredTable={status:'guidance',claims:[],citations:[],explanation:'The matching extracted tables contain '+count+' rows. This answer can display up to '+tablePolicy.maxRows+' rows; narrow the request by document, page or section.'};
-                    }else{
-                        const rows=await forUser(userId,async(tx,ws)=>{
-                            if(await lockWorkspace(tx,ws)!==start.revision)throw conflict('Your documents changed. Please ask again.');
-                            await conversation(tx,id);
-                            return readTableRows(tx,ws,start.effectiveScope,selected);
-                        });
-                        const incomplete=start.selected.filter(d=>selected.some(t=>t.documentId===d.id)&&extractionWarnings(d.warnings).length).map(d=>d.name);
-                        structuredTable=tableAnswer(selected,rows,true,incomplete);
-                    }
-                    if(structuredTable){
-                        dependencies=[...new Set(start.selected.filter(d=>d.active_version_id&&['ready','partial'].includes(d.status)).map(d=>d.active_version_id!))];
-                        trace('table.completed',{tables:selected.length,rows:count,claims:structuredTable.claims.length,status:structuredTable.status});
-                    }else trace('table.row_contract_incomplete',{tables:selected.length,expectedRows:count});
-                }
-            }
-        }
-        if(structuredTable)answer=structuredTable;
-        else {
         // Conversation context is deterministic and version-scoped; the question
         // cannot be silently replaced by a failed LLM rewrite.
         const context = contextualQuestion(question,start.turn);
         const query = route.kind === 'discovery' ? route.topic : priorTopic??plannedQuery(question,context.query,plan);
-        const prompt=priorTopic?`Current user request: ${question}\nTopic requested in the previous user message (not a verified document or fact): ${priorTopic}\nExplain relevant information from current PDF passages. If the user requests a singular document summary but the previous search did not identify one verified file, state the supported information without claiming that a specific file was previously established. Interpret minor spelling mistakes; do not summarize unrelated documents.`:independentLibraryOverview(question)?context.prompt+'\nSummarize each represented searchable document separately. Provide at least one independently cited factual claim per represented document, then additional key details when supported. Do not omit a document merely because another has more passages. Never invent unseen sections.':directSummary?context.prompt+'\nServer resolved the subject to the selected PDF. Summarize its purpose, main sections, key rules, and important exceptions using current evidence across its pages, not the prior chat.':plannedPrompt(context.prompt,plan);
+        const prompt=priorTopic?`Current user request: ${question}\nTopic requested in the previous user message (not a verified document or fact): ${priorTopic}\nExplain the relevant information in current PDF passages. Interpret minor spelling mistakes in the topic. Do not infer that the previous search succeeded, or summarize unrelated documents.`:independentLibraryOverview(question)?context.prompt+'\nSummarize the major supported subject matter of every searchable document represented in the excerpts. Group by document; identify missing coverage, and never invent unseen sections.':directSummary?context.prompt+'\nServer resolved the subject to the selected PDF. Summarize its purpose, main sections, key rules, and important exceptions using current evidence across its pages, not the prior chat.':plannedPrompt(context.prompt,plan);
         const plannedMode=priorTopic?(start.ready===1?'page':'document'):directSummary?'page':independentLibraryOverview(question)?(start.ready===1?'page':'document'):plannedCoverage(plan,start.ready);
         trace('search.query', { rewritten: query !== question, original: traceContent(question), resolved: traceContent(query) });
         keys=route.kind==='content'?answerKeys(question,start.revision,start.scope,start.effectiveScope,start.selected,{...activeModels,generation:activeGenerationIdentity},!!priorTopic||!!directSummary||!!start.turn||(reference!==undefined&&reference!=='independent'),plan?JSON.stringify([plan.mode,query]):''):null;
@@ -280,30 +242,24 @@ async function answerQuestion(userId: string, id: string, question: string, requ
             dependencies=[...new Set(retrieved.map(e=>e.versionId))];
             trace('rag.evidence_budget',{retrieved:retrieved.length,retained:evidence.length,retainedCharacters:evidence.reduce((n,e)=>n+e.content.length,0),retainedDocuments:new Set(evidence.map(e=>e.documentId)).size});
             checkDeadline();
-            if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:selectDocumentEvidence,confirm:confirmDocumentEvidence,verify:verifyClaims});
+            if(route.kind==='discovery')answer=await discover(route.topic,evidence,start.ready,{propose:proposeDocumentMatches,verify:verifyClaims,review:reviewDocumentMatches});
             else{
                 const result=await answerFromEvidence(prompt,evidence,{draft:draftAnswer,verify:verifyClaims,review:reviewClaims},{mode:priorTopic||directSummary?'overview':plan?.mode,originalQuestion:question,previous:start.turn,resolved:directContent||!!start.turn||start.effectiveScope?.length===1,singleSource:start.ready===1&&start.partialCount===0&&start.unavailableCount===0,requiredDocumentIds:(plan?.mode==='comparison'||/\b(?:compare|comparison|versus|vs\.?|differences? between)\b/i.test(question))&&start.effectiveScope&&start.effectiveScope.length>1?start.effectiveScope:undefined});
                 answer=result.answer;
-                if(result.stage==='verified_partial')keys=null;
                 // Semantic intent reuse requires independently proven unit price
                 // and one unambiguous source. Other questions use exact cache only.
                 const screened=keys?.semantic?screenEvidence(evidence):null;
                 semanticAllowed=!!screened&&screened.flagged===0&&start.ready===1&&start.partialCount===0&&start.unavailableCount===0&&verifiedUnitPrice(question,answer,screened.evidence);
-                if((directSummary||independentLibraryOverview(question)||libraryWideQuestion(question)&&(coverageMode(question,start.ready)||plannedMode))&&answer.claims.length){
+                if(libraryWideQuestion(question)&&(coverageMode(question,start.ready)||plannedMode)&&answer.claims.length){
                     const covered=new Set(evidence.map(e=>e.documentId)).size;
-                    const cited=new Set(answer.citations.map(c=>c.documentId)).size;
-                    const pages=new Set(evidence.map(e=>e.documentId+':'+e.pageNumber)).size;
-                    const totalPages=start.selected.filter(d=>['ready','partial'].includes(d.status)).reduce((n,d)=>n+(d.page_count??0),0);
-                    const note='Retrieved passages cover '+covered+' of '+start.ready+' searchable documents'+(totalPages?(' and '+pages+' of '+totalPages+' recorded pages'):'')+'; verified claims cite '+cited+' document'+(cited===1?'':'s')+'.';
-                    answer={...answer,explanation:[answer.explanation,note,cited<start.ready?'Some requested documents are not represented in the verified answer.':''].filter(Boolean).join(' ')};
-                    if(cited<start.ready)keys=null;
+                    if(covered<start.ready)answer={...answer,explanation:[answer.explanation,`Retrieved excerpts from ${covered} of ${start.ready} searchable documents; this is not an exhaustive comparison.`].filter(Boolean).join(' ')};
                 }
                 trace('rag_answer',{retrievedChunks:evidence.length,retrievedVersions:dependencies.length,partialCoverage:start.partialCount+start.unavailableCount>0,stage:result.stage,attempts:result.attempts,draftClaims:result.draftClaims,verifiedClaims:answer.claims.length});
             }
             const notices=answerCoverageNotes({vectorUsed:!!embedding,activeModel:activeModels.embedding,documents:start.selected,citedIds:answer.citations.map(c=>c.documentId),broad:route.kind==='discovery'||libraryWideQuestion(question),answered:answer.claims.length>0});
             if(notices.length)answer={...answer,explanation:[answer.explanation,...notices].filter(Boolean).join(' ')};
         }
-        }
+
     }
     checkDeadline();
     reportProgress('saving');

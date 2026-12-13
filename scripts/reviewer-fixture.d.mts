@@ -1,1 +1,1 @@
-export function reviewerPdf(rate:number,kind?:'manual'|'other'|'registry'):Buffer;
+export function reviewerPdf(rate:number,kind?:'manual'|'other'):Buffer;

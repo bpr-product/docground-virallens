@@ -50,7 +50,7 @@ export function claimMarkers(answer:Answer,claimIndex:number):{index:number;cita
 
 export function catalogSections(answer:Answer){
     const sections=answer.catalogSections;
-    if(!['metadata','answered'].includes(answer.status)||!sections?.length)return null;
+    if(answer.status!=='metadata'||!sections?.length)return null;
     let next=0;
     for(const s of sections){if(!s.label||!Number.isInteger(s.start)||!Number.isInteger(s.end)||s.start!==next||s.end<=s.start||s.end>answer.claims.length)return null;next=s.end;}
     return next===answer.claims.length?sections:null;
